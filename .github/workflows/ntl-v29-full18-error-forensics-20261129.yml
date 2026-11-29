@@ -53,6 +53,24 @@ jobs:
                                   texts.append(o.text)
               known=['V2 score mismatch','native score IDs misaligned','native score labels misaligned','pre-V2 IDs misaligned','V1 not applied or missing post scores','expected pinned v29 source default branch','invalid typography input probabilities','V1/protection evidence axis mismatch','truth alignment mismatch','group contract mismatch','typography replay parity mismatch','full native inference not confirmed','saved stage axes mismatch','panel or label axis mismatch','score axis mismatch','prediction axis mismatch','final ID mismatch','No space left on device','CUDA out of memory','FileNotFoundError','NameError','KeyError','ImportError','ModuleNotFoundError','TimeoutError','AssertionError','ValueError','RuntimeError','MemoryError','PapermillExecutionError','SIGKILL']
               combined='\n'.join(texts)
+              # Strip ANSI sequences and JSON escaped ANSI before narrow exception extraction.
+              clean=re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',combined)
+              clean=re.sub(r'\\u001b\[[0-9;]*[A-Za-z]','',clean)
+              clean=clean.replace('\\n','\n')
+              # Emit only allowlisted diagnostics; never output arbitrary source text.
+              signatures={
+                'path_str_division':r"unsupported operand type\(s\) for /: ['\"]str['\"] and ['\"]str['\"]",
+                'path_str_no_exists':r"['\"]str['\"] object has no attribute ['\"]exists['\"]",
+                'type_error':r'\bTypeError\b',
+                'data_dir_train_read':r'DATA_DIR\s*/\s*["\']train\.csv["\']',
+                'data_dir_test_read':r'DATA_DIR\s*/\s*["\']test\.csv["\']',
+                'data_dir_injection':r'DATA_DIR = _ntl_panel\.prepare\(DATA_DIR\)',
+                'cell_index':r'In\[[0-9]+\]',
+                'exec_cell_error':r'Exception encountered at ["\']In\[[0-9]+\]["\']'
+              }
+              log('PRECISE_ERROR_SIGNATURES',{k:len(re.findall(v,clean)) for k,v in signatures.items()})
+              log('EXCEPTION_CELL_LOCATIONS',sorted(set(re.findall(r'In\[[0-9]+\]',clean)))[:20])
+              log('ERROR_KIND_COUNTS',{k:len(re.findall(r'\b'+k+r'\b',clean)) for k in ('TypeError','AttributeError','NameError','KeyError','ValueError','AssertionError','FileNotFoundError','RuntimeError','ImportError')})
               hits={k:combined.count(k) for k in known if k in combined}
               log('ERROR_SIGNATURES',hits)
               log('STAGE_MARKERS',{k:combined.count(k) for k in ['NTL_FABLE_252_PREPARED','FAST_COMMIT=False','HAS_FULL_GPU_ASSETS: True','V2 Soft Typography complete','V29_FULL18_AGGREGATE','Exported /kaggle/working/submission.parquet']})
