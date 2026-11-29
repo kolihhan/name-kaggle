@@ -50,14 +50,16 @@ jobs:
           with tempfile.TemporaryDirectory() as tmp:
               root=Path(tmp);out=root/'trace';out.mkdir()
               ref='kolihhan/ntl-v36-csim-stage-diagnostic-500-20261128'
-              p=cmd('kernels','output',ref,'-p',str(out),'--file-pattern',r'(^|/)private-stage-trace/(partial_manifest[.]json|[a-z_]+[.]npz)$','-o')
+              p=cmd('kernels','output',ref,'-p',str(out),'--file-pattern',r'(^|/)private-stage-trace/(partial_manifest[.]json|[a-z0-9_]+[.]npz)$','-o')
               assert p.returncode==0,'private trace download blocked'
               m=list(out.rglob('partial_manifest.json'));assert len(m)==1,'missing private trace manifest'
               m=m[0];manifest=json.loads(m.read_text())
               assert manifest['source_sha']==PIN and manifest['cohort_sha']==COHORT and manifest['asset_manifest_sha']==ASSET and manifest['rows']==500
               assert manifest['v1_status']=='applied'
               for item in manifest['stages'].values():
-                  p=m.parent/item['file'];assert p.is_file() and sha(p)==item['sha256'],'trace file mismatch'
+                  p=m.parent/item['file']
+                  assert p.is_file(),'missing trace stage '+item['file']
+                  assert sha(p)==item['sha256'],'trace digest mismatch '+item['file']
               def arr(name):
                   p=m.parent/manifest['stages'][name]['file']
                   with np.load(p,allow_pickle=False) as a:return {k:a[k] for k in a.files}
