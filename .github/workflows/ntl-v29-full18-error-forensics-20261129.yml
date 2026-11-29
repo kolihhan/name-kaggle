@@ -1,0 +1,60 @@
+name: NTL v29 private error forensics read only
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-v29-full18-error-forensics-20261129.yml]
+permissions: {contents: read}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+          python - <<'PY'
+          import os,json,subprocess,re,httpx,tempfile
+          from pathlib import Path
+          ref='kolihhan/ntl-v29-full18-diagnostic-252-20261129'
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=90)
+          p=cmd('kernels','status',ref)
+          log('WORKER',{'exit':p.returncode,'status':re.findall(r'KernelWorkerStatus[.][A-Z_]+',p.stdout+p.stderr)})
+          # Read only the private notebook execution log. Do not output raw log, source rows, IDs or credentials.
+          with tempfile.TemporaryDirectory() as tmp:
+              p=cmd('kernels','output',ref,'-p',tmp,'--file-pattern',r'(^|/)[^/]+[.]log$','-o')
+              files=list(Path(tmp).rglob('*.log'))
+              log('LOG_FETCH',{'exit':p.returncode,'files':len(files)})
+              texts=[f.read_text(errors='replace') for f in files]
+              with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as s:
+                  s.get('https://www.kaggle.com')
+                  hdr={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN'],'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+                  def req(route,data):
+                      return s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr)
+                  author,slug=ref.split('/')
+                  r=req('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':author,'kernelSlug':slug,'tab':'output'})
+                  log('PRIVATE_VIEW',{'status':r.status_code})
+                  if r.is_success:
+                      vm=r.json()
+                      v=req('kernels.KernelsService/ListKernelVersions',{'kernelId':int(vm['kernel']['id']),'sortOption':'VERSION_ID','pageSize':10})
+                      log('VERSION_LOOKUP',{'status':v.status_code})
+                      if v.is_success:
+                          items=v.json().get('items',[])
+                          run=next((x.get('run') for x in items if (x.get('run') or {}).get('id')),None)
+                          if run:
+                              log('RUN_METADATA',{'keys':sorted(run),'status':run.get('status'),'error_type':run.get('errorType')})
+                              o=req('kernels.KernelsService/GetKernelSessionOutput',{'kernelSessionId':int(run['id'])})
+                              log('SESSION_OUTPUT',{'status':o.status_code})
+                              if o.is_success:
+                                  texts.append(o.text)
+              known=['V2 score mismatch','native score IDs misaligned','native score labels misaligned','pre-V2 IDs misaligned','V1 not applied or missing post scores','expected pinned v29 source default branch','invalid typography input probabilities','V1/protection evidence axis mismatch','truth alignment mismatch','group contract mismatch','typography replay parity mismatch','full native inference not confirmed','saved stage axes mismatch','panel or label axis mismatch','score axis mismatch','prediction axis mismatch','final ID mismatch','No space left on device','CUDA out of memory','FileNotFoundError','NameError','KeyError','ImportError','ModuleNotFoundError','TimeoutError','AssertionError','ValueError','RuntimeError','MemoryError','PapermillExecutionError','SIGKILL']
+              combined='\n'.join(texts)
+              hits={k:combined.count(k) for k in known if k in combined}
+              log('ERROR_SIGNATURES',hits)
+              log('STAGE_MARKERS',{k:combined.count(k) for k in ['NTL_FABLE_252_PREPARED','FAST_COMMIT=False','HAS_FULL_GPU_ASSETS: True','V2 Soft Typography complete','V29_FULL18_AGGREGATE','Exported /kaggle/working/submission.parquet']})
+              log('FORENSIC_SCOPE',{'read_only':True,'gpu_launch':False,'submission':False,'raw_log_exported':False,'diagnosis_available':bool(hits)})
+          PY
