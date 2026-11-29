@@ -1,0 +1,129 @@
+name: NTL real 500-row stage trace Apex causal replay CPU
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-csim-apex-causal-replay-20261129.yml]
+permissions: {contents: read}
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ntl_csim_champion_panel.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - name: Verify trace hashes and replay source-exact Apex stages without model inference
+        run: |
+          set -euo pipefail
+          test ! -e data/train.csv
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1 pandas==2.3.3 numpy==2.3.4 pyarrow==21.0.0
+          python - <<'PY'
+          import os,json,hashlib,httpx,tempfile,subprocess,zipfile,re
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          from scripts.ntl_csim_champion_panel import freeze,sha
+          PIN='5988d64922650bf94490810effb7278907b301c07f581efbc6d4865d84e63d52'
+          COHORT='a59b8150bb1de990209408d7ce42c4b3a115c6eaee6b7cdfe0d14d0574599a74'
+          ASSET='36c4fdb78fae909c453acf7982ce8aba391dc4a9f7ee541462a5e1506df2fbe2'
+          POOL='fe6ece20e6f9f2fe5fb3c47f2aaa9749394c1056bc688a8eab865e0dc2bb56df'
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*args,timeout=150):return subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=timeout)
+          def get(args,d,name):
+              d.mkdir()
+              p=cmd(*args,'-p',str(d),'-q')
+              assert p.returncode==0,'pinned acquisition blocked '+name
+              f=list(d.rglob(name))
+              if not f:
+                  for z in d.glob('*.zip'):
+                      with zipfile.ZipFile(z) as q:
+                          members=[x for x in q.namelist() if Path(x).name==name]
+                          if len(members)==1:
+                              out=d/name;out.write_bytes(q.read(members[0]));f.append(out)
+              assert len(f)==1
+              return f[0]
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp);out=root/'trace';out.mkdir()
+              ref='kolihhan/ntl-v36-csim-stage-diagnostic-500-20261128'
+              p=cmd('kernels','output',ref,'-p',str(out),'--file-pattern',r'(^|/)private-stage-trace/(partial_manifest[.]json|[a-z_]+[.]npz)$','-o')
+              assert p.returncode==0,'private trace download blocked'
+              m=list(out.rglob('partial_manifest.json'));assert len(m)==1,'missing private trace manifest'
+              m=m[0];manifest=json.loads(m.read_text())
+              assert manifest['source_sha']==PIN and manifest['cohort_sha']==COHORT and manifest['asset_manifest_sha']==ASSET and manifest['rows']==500
+              assert manifest['v1_status']=='applied'
+              for item in manifest['stages'].values():
+                  p=m.parent/item['file'];assert p.is_file() and sha(p)==item['sha256'],'trace file mismatch'
+              def arr(name):
+                  p=m.parent/manifest['stages'][name]['file']
+                  with np.load(p,allow_pickle=False) as a:return {k:a[k] for k in a.files}
+              native=arr('native');post=arr('post_v1');apex=arr('apex_refined');final=arr('final');protect=arr('apex_protection');selected=arr('v1_selected')
+              ids=native['ids'];labs=native['labels'];assert len(ids)==500 and len(set(ids))==500 and len(labs)==18
+              for a in (post,apex,final,protect,selected):assert np.array_equal(ids,a['ids'])
+              for a in (native,post,apex):assert np.array_equal(labs,a['labels']) and a['logits'].shape==(500,18) and np.isfinite(a['logits']).all()
+              pub=get(['datasets','download','markbarney/ntl-matched-passages-five-models-1k','-f','passages.csv'],root/'pub','passages.csv')
+              train=get(['competitions','download','name-that-llm','-f','train.csv'],root/'train','train.csv')
+              pool=get(['datasets','download','crtproduction/name-that-llm-open-pool','-f','ntl_open_pool.parquet'],root/'pool','ntl_open_pool.parquet')
+              assert sha(pool)==POOL
+              pair,receipt=freeze(pub,train,pool);assert receipt['cohort_sha']==COHORT
+              test,truth=pair;assert test.id.tolist()==ids.tolist()
+              y=truth.model.to_numpy(str);groups=truth.prompt_id.to_numpy(str);texts=test.text.to_numpy(str)
+              # Fetch exact original source; only print narrowly scoped source expressions, never execute donor.
+              with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as s:
+                  s.get('https://www.kaggle.com')
+                  hdr={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN'],'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+                  def req(route,data):
+                      r=s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr);r.raise_for_status();return r
+                  v=req('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':'evgendvorkin','kernelSlug':'name-that-llm-deep-forensic-eda-with-analogie','tab':'output'}).json()
+                  items=req('kernels.KernelsService/ListKernelVersions',{'kernelId':int(v['kernel']['id']),'sortOption':'VERSION_ID','pageSize':200}).json()['items']
+                  sel=[x for x in items if (x.get('version') or {}).get('versionNumber')==36 and (x.get('run') or {}).get('id')]
+                  assert len(sel)==1
+                  raw=req('kernels.KernelsService/GetKernelSessionSource',{'kernelSessionId':int(sel[0]['run']['id']),'includeOutputIfAvailable':False}).text
+                  assert hashlib.sha256(raw.encode()).hexdigest()==PIN
+              source=''.join(json.loads(raw)['cells'][54]['source'])
+              assert hashlib.sha256(source.encode()).hexdigest()=='15c3ff944e098a0fd5e5e8c6cd530f051d46f62fe915a6cc31f6a3d1148d0b35'
+              log('APEX_SOURCE_DECISIONS',[{'line':i+1,'code':l.strip()[:240]} for i,l in enumerate(source.splitlines()) if re.search(r'current_preds|refined_preds|_v1_glm_mask|_protect|spaced_allowed|spaced_forbidden|no_curly|no_gemini|final_preds|argmax|if .* in t|if .*startswith',l) and len(l)<300])
+              base=labs[post['logits'].argmax(1)]
+              pre=labs[native['logits'].argmax(1)]
+              r=labs[apex['logits'].argmax(1)]
+              real=final['predictions']
+              gm=np.isin(base,['glm-5.3','glm-5.3-flash'])|protect['mask']
+              residual=np.where(gm,base,r)
+              # Independently replay the documented typography rules in order.
+              z=apex['logits'];q=np.exp(z-z.max(1,keepdims=True));q/=q.sum(1,keepdims=True)
+              after=residual.copy()
+              allowed={'claude-opus-4-6','claude-opus-5','glm-5.3','glm-5.3-flash'}
+              forbidden=np.array([x not in allowed for x in labs])
+              nocurly=np.array([x.startswith(('claude-','glm-')) for x in labs])
+              nogemini=np.array([x.startswith('gemini-') for x in labs])
+              stages=[];masks={}
+              for name,mask,trigger in [
+                  ('spaced_dash',forbidden,lambda t,p:' — ' in t and p not in allowed),
+                  ('curly_quote',nocurly,lambda t,p:'’' in t and p.startswith(('claude-','glm-'))),
+                  ('gemini_dash',nogemini,lambda t,p:'—' in t and p.startswith('gemini-'))]:
+                  prior=after.copy()
+                  for i,t in enumerate(texts):
+                      if trigger(t,after[i]):
+                          q[i,mask]=0
+                          if q[i].sum()>0:
+                              q[i]/=q[i].sum();after[i]=labs[q[i].argmax()]
+                  stages.append((name,prior,after.copy()))
+                  masks[name]=(prior!=after)
+              parity=np.array_equal(after,real)
+              log('APEX_REPLAY_PARITY',{'exact_match':bool(parity),'mismatches':int((after!=real).sum()),'rows':500,'v1_selected':int(selected['mask'].sum()),'protection_count':int(protect['mask'].sum())})
+              # No causal attribution if independent same-row replay does not match.
+              if not parity:
+                  log('APEX_REPLAY_SCOPE',{'status':'BLOCKED_REPLAY_MISMATCH','actual_metrics_authorized':False,'gpu':False,'submission':False});raise SystemExit(0)
+              def counts(a,b):
+                  old=a==y;new=b==y
+                  g,inv=np.unique(groups,return_inverse=True);assert len(g)==100
+                  delta=np.bincount(inv,weights=new.astype(float)-old.astype(float))/5
+                  rng=np.random.default_rng(20261129);ci=np.quantile(delta[rng.integers(0,len(g),(2000,len(g)))].mean(1),[.025,.975]).tolist()
+                  return {'base':float(old.mean()),'BA5':float(new.mean()),'delta':float(new.mean()-old.mean()),'ci':ci,'changed':int((a!=b).sum()),'rescues':int((~old&new).sum()),'regressions':int((old&~new).sum()),'by_class':{k:{'before':int((old&(y==k)).sum()),'after':int((new&(y==k)).sum())} for k in sorted(set(y))}}
+              log('APEX_STAGE_EFFECTS',{'native_to_v1':counts(pre,base),'v1_to_residual':counts(base,residual),'residual_to_final':counts(residual,real),'v1_to_final':counts(base,real),'typography_steps':{name:counts(a,b) for name,a,b in stages}})
+              log('APEX_REPLAY_SCOPE',{'status':'EXACT_REPLAY','diagnostic_only':True,'truth_classes':5,'output_classes':18,'independent_source':False,'gpu':False,'submission':False,'promotion':False,'raw_rows_exported':False})
+          PY
