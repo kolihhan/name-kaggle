@@ -1,3 +1,11 @@
+# 2026-11-29 — Exact Apex replay localizes the failure to a hard typography exclusion
+
+[Actual CPU replay 46211639426](https://github.com/kolihhan/name-kaggle/actions/runs/46211639426): all 500 final predictions reproduced exactly from hash-verified private trace, zero mismatches. Native .478 → V1 .552 (44 rescue/7 regress) → residual with protection .560 (4 rescue/0 regress) → final .528 (0 rescue/16 regress). The spaced-dash and curly-quote hard rules changed zero decisions on this cohort; the any-em-dash Gemini exclusion alone changed 16, all correct-to-wrong Gemini 3.7 Flash. Paired prompt bootstrap delta from residual to final -0.032, CI [-.046,-.018]. No claim of effect on official test or .730 v29. Five truth classes, 18 output labels, publisher source not independent, historical asset versions not fully verified. Source-specific failure is established; universal removal is not yet justified.
+
+Next: source-pinned .730 v29 typography implementation/call-site audit and marker prevalence by class/length on official spent train versus disjoint 864 complete five-way publisher prompts. This is source shift characterization, not a fresh leaderboard predictor or full18 promotion. Retain V1/residual, avoid hard zero-probability exclusions in a proposed source-robust evidence layer unless genuinely supported. No GPU, no official submission, no threshold optimization against the spent 500-row panel. Current verified Public best .730; Private unknown.
+
+---
+
 # 2026-11-29 — Actual 500-row v36 lineage evidence: likelihood gains, Apex regressions
 
 [Authenticated private aggregate, attempt 4](https://github.com/kolihhan/name-kaggle/actions/runs/46163588414/attempts/4): COMPLETE, 500 rows, five truth classes, 18-output score space, V1 applied. Native BA5 .478 (239 correct); V1 .552 (276 correct, 44 rescues/7 regressions); final .528 (264 correct, V1→final 4 rescues/16 regressions, paired prompt CI [-.040,-.008]). Gemini 3.7 Flash recall .36→.20 after V1. 74 blind reciprocal pairs, 73 same prompt, zero repeated truth label; soft pair correction gave 0 changes post-V1; hard correction gave 2 rescues and 0 regressions, CI [0,.01], diagnostic only. No evidence of a broadly transferable decoder improvement.
