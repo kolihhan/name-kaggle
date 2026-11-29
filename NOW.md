@@ -1,3 +1,13 @@
+# 2026-11-29 — Actual 500-row v36 lineage evidence: likelihood gains, Apex regressions
+
+[Authenticated private aggregate, attempt 4](https://github.com/kolihhan/name-kaggle/actions/runs/46163588414/attempts/4): COMPLETE, 500 rows, five truth classes, 18-output score space, V1 applied. Native BA5 .478 (239 correct); V1 .552 (276 correct, 44 rescues/7 regressions); final .528 (264 correct, V1→final 4 rescues/16 regressions, paired prompt CI [-.040,-.008]). Gemini 3.7 Flash recall .36→.20 after V1. 74 blind reciprocal pairs, 73 same prompt, zero repeated truth label; soft pair correction gave 0 changes post-V1; hard correction gave 2 rescues and 0 regressions, CI [0,.01], diagnostic only. No evidence of a broadly transferable decoder improvement.
+
+Private inference elapsed 7201.67s; remaining GPU quota 26.64h; historical mount versions not proven byte-identical, provider/independent source not proven, five-class scope, actual v36 lineage not .730 v29. Public .730 #59044358, private unknown. Preserve existing actual scores and use CPU-only counterfactual replay, no fresh GPU or official submit. Uncertain matching exactness synthetic test [46168892277](https://github.com/kolihhan/name-kaggle/actions/runs/46168892277) passed at 1.11e-16 brute force error, engineering only; pair odds not calibrated.
+
+Apex causal replay first attempt [46211361604](https://github.com/kolihhan/name-kaggle/actions/runs/46211361604) blocked at trace file validation before any replay. File filter excluded digit-containing stage names (e.g. post_v1); corrected regex, separately report missing vs SHA mismatch, never relax hash checks. Require exact 500-row final replay parity before attribution to residual/typography or designing evidence-preserving layer. Results do not establish leaderboard effect.
+
+---
+
 # 2026-11-29 01:02 MYT — Authenticated Public best .730; separate original research from reproduction
 
 Official Kaggle ledger [46163588414 attempt 2](https://github.com/kolihhan/name-kaggle/actions/runs/46163588414/attempts/2) confirms **#59044358 COMPLETE 0.730 Public BA**. This is exact Pablodiegoo v29 public-source reproduction (pinned source SHA256 58a7db194e3ec53220911edbd2ab7553f7fc42c40eb998bc68e3c713237cfaa8), not original research. Previous reproduced .718 #58755304 remains scored and unchanged. Private scores are not available. Do not infer private performance from either public score.
