@@ -1,0 +1,51 @@
+name: NTL v29 full18 private diagnostic read-only status
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-v29-full18-private-status-20261129.yml]
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import subprocess,re,json,csv,io,tempfile
+          from pathlib import Path
+          ref='kolihhan/ntl-v29-full18-diagnostic-252-20261129'
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=90)
+          p=cmd('kernels','status',ref)
+          status=re.findall(r'KernelWorkerStatus[.][A-Z_]+',p.stdout+p.stderr)
+          log('V29_ACTUAL_WORKER',{'ref':ref,'exit':p.returncode,'status':status})
+          if p.returncode==0 and 'KernelWorkerStatus.COMPLETE' in status:
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=cmd('kernels','output',ref,'-p',tmp,'--file-pattern',r'(^|/)v29-full18-diagnostic/aggregate[.]json$','-o')
+                  fs=list(Path(tmp).rglob('aggregate.json'))
+                  log('V29_AGGREGATE_FETCH',{'exit':p.returncode,'files':len(fs)})
+                  if p.returncode==0 and len(fs)==1:
+                      d=json.loads(fs[0].read_text())
+                      assert d['source_sha']=='58a7db194e3ec53220911edbd2ab7553f7fc42c40eb998bc68e3c713237cfaa8'
+                      assert d['rows']==252 and d['truth_classes']==d['output_classes']==18 and d['typography_replay_exact_rows']==252
+                      assert d['actual_full_gpu_inference'] is True and d['official_submission'] is False and d['promotion'] is False
+                      log('V29_ACTUAL_FULL18',d)
+          q=cmd('quota','--format','json')
+          if q.returncode==0:log('V29_QUOTA',{'remaining_gpu_hours':[str(x['remaining']) for x in json.loads(q.stdout) if x.get('resource')=='GPU']})
+          q=cmd('competitions','submissions','name-that-llm','-v')
+          if q.returncode==0:
+              rows=list(csv.DictReader(io.StringIO(q.stdout.lstrip('\ufeff'))))
+              scores=[]
+              for r in rows:
+                  try:scores.append(float(r.get('publicScore','')))
+                  except (TypeError,ValueError):pass
+              log('OWNER_SCORE',{'best_public':max(scores) if scores else None,'selected':[{k:r.get(k) for k in ('ref','status','publicScore','privateScore')} for r in rows if r.get('ref')=='59044358']})
+          log('STATUS_SCOPE',{'new_gpu':False,'submission':False,'raw_rows_exported':False})
+          PY
