@@ -1,3 +1,13 @@
+# 2026-11-30 — Retire exact CCR compression reranker; source admission is the bottleneck
+
+[Actual v29 top-k audit #46278596688](https://github.com/kolihhan/name-kaggle/actions/runs/46278596688): post score Top1/2/3/5 .61905/.80556/.86905/.96429, not attainable BA. Kimi .14286/.14286/.28571/.78571 (actual decision .07143), Gemini3.7 .14286/.64286/.85714/1, Terra .42857/.92857/1/1. Correct ranking headroom does not prove independent evidence exists. One-line Gemini mask candidate hash f149699ff4ba31c9a3507d3a3c94a21595a8b87d32456f103ee95f6eaaae976c, DIAGNOSTIC_ONLY, no submission.
+
+[Actual CCR #46288367371](https://github.com/kolihhan/name-kaggle/actions/runs/46288367371): spent full18 v29 pre-typography baseline .619048; style conditional compression .555556 (-.063492; 9 rescue/25 regress; paired 14-group CI [-.134921,~0]); raw control .539683 (-.079365; 9/29; CI [-.123016,-.035714]). Eligible249, top2 truth201. Failed preregistered +.02 and positive CI screening. RETIRE this exact two-bank 12-reference dictionary compression intervention, not pairwise ranking or all style representations. No threshold sweep or repeated proxy patches.
+
+Next: bounded metadata intake for newer independently collected generator responses, including served model and exact prompt provenance where accessible. Existing 252 publisher panel and official TRAIN are spent; missing independent full18 source blocks new candidate promotion. Source listing/rights alone is not admission; check upstream prefit overlap, actual model IDs, protocol and frozen unused groups before scoring. No new GPU/training/submission in this cycle. Public .730 remains best, last verified GPU 22.38h, Private unknown.
+
+---
+
 # 2026-11-29 — v29 .730 real full18 diagnostic complete, Gemini hard mask causal failure
 
 [Authenticated private aggregate #46261548314](https://github.com/kolihhan/name-kaggle/actions/runs/46261548314): COMPLETE, actual 252/252 full GPU inference, all 18 truth/output classes, 14 rows per label, exact final typography replay 252/252. Base argmax 151/252 (.599206) -> pre-V2 156/252 (.619048; 13 rescues/8 regressions, V1 selected100) -> residual 156/252 (1/1) -> final 150/252 (.595238; 0 rescues/6 regressions). Removing only default V2 Gemini em-dash hard mask yields 156/252 (+.023810 vs final, paired prompt bootstrap CI [.007937,.043651], 6 rescues/0 regressions, nine decisions changed). No-typography identical aggregate on this panel. Independent source and historical asset versions unverified; panel previously spent; no row-paired v36 comparison established despite equal rows. Runtime 4313.55s, authenticated GPU remaining 22.38h. Public reference reproduction .730 #59044358 remains best, Private unknown. No new neural training or official submission.
