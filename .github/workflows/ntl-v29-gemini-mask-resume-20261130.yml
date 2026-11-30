@@ -74,6 +74,9 @@ jobs:
               return list(csv.DictReader(io.StringIO(p.stdout.lstrip('\ufeff'))))
           def submitted(rows):return [x for x in rows if MARKER in str(x.get('description','')) or DEST.split('/')[1] in str(x.get('description',''))]
           rows=ledger()
+          log('OWNER_LEDGER',{'public_best':max((float(x['publicScore']) for x in rows if x.get('publicScore')),default=None),'candidate_matches':len(submitted(rows))})
+          q=cmd('quota','--format','json');assert q.returncode==0
+          log('GPU_BALANCE',{'remaining_hours':[x['remaining'] for x in json.loads(q.stdout) if x.get('resource')=='GPU']})
           if submitted(rows):
               log('ONE_SHOT_ALREADY_SUBMITTED',{'count':len(submitted(rows)),'refs':[x.get('ref') for x in submitted(rows)]});raise SystemExit(0)
           assert any(x.get('ref')=='59044358' and x.get('publicScore')=='0.730' for x in rows)
@@ -81,24 +84,10 @@ jobs:
           assert slots>=1,'no slot'
           log('ONE_SHOT_SLOT',{'available':slots,'diagnostic_exception':True,'independent_gate_passed':False})
           with tempfile.TemporaryDirectory() as tmp:
-              root=Path(tmp);prior=root/'prior';prior.mkdir()
-              p=cmd('kernels','pull',REF,'-p',str(prior),'-m')
-              assert p.returncode==0
-              md=json.loads((prior/'kernel-metadata.json').read_text())
+              root=Path(tmp)
               expected_data=set("jamesliebel/glm53-iq3xxs-segs-a-mirror jamesliebel/glm53-iq3xxs-segs-b-mirror jamesliebel/glm53-flash-iq3xxs-segs-mirror lightningv08/ntl-olmo2-native24-final-inference-assets crtproduction/name-that-llm-open-pool seyitkaangunes/ntl-extra-api-passages abdullah1afify/ntl-generations dophuchung/ntl-proxy-generations zbigniewkirchner/ntl-qwen3-8b-lora-claude-head dhruvtibarewal/nlm-matched-clean dhruvtibarewal/nlm-offline-wheels lucasboesen/ntl-free-proxy-generations melvindenishl/ntl-open-pool-v13-snapshot nuridudak/ntl-q14-lora-v4 lumibee/ntl-prefixb-full-115 nishantdahal/ntl-handwriting-blend dhruvtibarewal/nlm-l24-adapters-v5 mercurydust/ntllm-chatgpt-a-b prvsiyan/prvsiyans-extended-name-that-llm-dataset pjmathematician/ultrabert-380m-ntl".split())
               expected_models=set("alexchilton/llama-3-1-8b-base/Transformers/default/1 qwen-lm/qwen-3/Transformers/8b-base/1 qwen-lm/qwen-3/Transformers/8b/1 qwen-lm/qwen-3/Transformers/4b-base/1 qwen-lm/qwen-3/Transformers/14b-base/1 qwen-lm/qwen-3-embedding/Transformers/8b/1 qwen-lm/qwen2.5/Transformers/14b/1 qwen-lm/qwen2.5/Transformers/7b/1".split())
               expected_kernels=set("lucasboesen/name-that-llm-glm4-9b-trunc25 lucasboesen/name-that-llm-extract-encoders2 lucasboesen/name-that-llm-electra-large-weights lucasboesen/name-that-llm-desklib-weights lucasboesen/name-that-llm-train-lora24-s7 lucasboesen/name-that-llm-train-tokattn lucasboesen/name-that-llm-train-tokattn2 vnton37nguyn/ntl-train-lora-qwen25-instyle estopadilla/ntl-glm-likelihood-train estopadilla/ntl-glm-prefix-ab".split())
-              assert md['id']==REF and md['competition_sources']==['name-that-llm']
-              assert set(md['dataset_sources'])==expected_data and set(md['model_sources'])==expected_models and set(md['kernel_sources'])==expected_kernels,'mount reference drift'
-              log('ONE_SHOT_ASSET_REFS',{'datasets':20,'models':8,'kernels':10,'exact_ref_sets':True,'historical_versions_verified':False})
-              # Source hash above pins one modified line; strip old outputs only.
-              for c in nb['cells']:
-                  if c.get('cell_type')=='code':c.update(outputs=[],execution_count=None)
-              out=root/'candidate';out.mkdir()
-              md.pop('id_no',None)
-              md.update(id=DEST,title=DEST.split('/')[1],code_file='candidate.ipynb',is_private=True,enable_gpu=True,enable_internet=False)
-              (out/'candidate.ipynb').write_text(json.dumps(nb,ensure_ascii=False))
-              (out/'kernel-metadata.json').write_text(json.dumps(md))
               listing=cmd('kernels','list','--mine','--search',DEST.split('/')[1],'-v')
               assert listing.returncode==0
               assert DEST in listing.stdout,'existing preview not found; no new GPU launch'
@@ -107,6 +96,21 @@ jobs:
               log('ONE_SHOT_RESUMED_WORKER',{'status':states,'ref':DEST,'new_gpu':False})
               if not states or states[-1]!='KernelWorkerStatus.COMPLETE':
                   log('ONE_SHOT_RESUME_NOT_COMPLETE',{'submission':False});raise SystemExit(0)
+              # Compare the already launched own notebook against the original
+              # frozen manifest, not the donor's mutable latest metadata.
+              actual=root/'existing';actual.mkdir()
+              p=cmd('kernels','pull',DEST,'-p',str(actual),'-m')
+              log('OWN_KERNEL_PULL',{'exit':p.returncode})
+              assert p.returncode==0
+              existing_md=json.loads((actual/'kernel-metadata.json').read_text())
+              expected={'dataset_sources':expected_data,'model_sources':expected_models,'kernel_sources':expected_kernels,'competition_sources':{'name-that-llm'}}
+              diff={k:{'missing':sorted(v-set(existing_md.get(k,[]))),'extra':sorted(set(existing_md.get(k,[]))-v)} for k,v in expected.items()}
+              log('OWN_MOUNT_DIFF',diff)
+              assert all(not x['missing'] and not x['extra'] for x in diff.values()),'own frozen mount reference drift'
+              assert existing_md.get('id')==DEST and existing_md.get('is_private') is True and existing_md.get('enable_internet') is False
+              existing=json.loads((actual/existing_md['code_file']).read_text())
+              def sources(n):return [(c['cell_type'],''.join(c['source']).rstrip()) for c in n['cells']]
+              assert sources(existing)==sources(nb),'pulled existing code differs'
               # Prove existing kernel version and code identity before resuming.
               with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as client:
                   client.get('https://www.kaggle.com')
@@ -120,13 +124,7 @@ jobs:
                   response.raise_for_status();existing=json.loads(response.text)
                   def sources(n):return [(c['cell_type'],''.join(c['source']).rstrip()) for c in n['cells']]
                   assert sources(existing)==sources(nb),'existing version code differs'
-              actual=root/'existing';actual.mkdir()
-              p=cmd('kernels','pull',DEST,'-p',str(actual),'-m');assert p.returncode==0
-              existing_md=json.loads((actual/'kernel-metadata.json').read_text())
-              for key in ('dataset_sources','model_sources','kernel_sources','competition_sources'):
-                  assert set(existing_md[key])==set(md[key])
-              assert existing_md.get('is_private') is True and existing_md.get('enable_internet') is False
-              log('ONE_SHOT_RESUMED_IDENTITY',{'version':1,'source_cells_match':True,'mount_refs_match':True,'new_gpu':False})
+              log('ONE_SHOT_RESUMED_IDENTITY',{'version':1,'source_cells_match':True,'mount_refs_match':True,'new_gpu':False,'historical_versions_verified':False})
               preview=root/'preview';preview.mkdir()
               p=cmd('kernels','output',DEST,'-p',str(preview),'--file-pattern',r'(^|/)submission[.]parquet$','-o')
               files=list(preview.rglob('submission.parquet'));assert p.returncode==0 and len(files)==1
