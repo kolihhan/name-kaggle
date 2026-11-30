@@ -117,7 +117,7 @@ jobs:
           # Exact original function is preserved and every original call
           # receives its original return value. No truth available in wrapper.
           lines=native.splitlines(True)
-          lines.insert(f[0].end_lineno,"\nimport sys as _ntl_dep_sys\n_ntl_dep_sys.path.insert(0,'/kaggle/temp')\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_original_blend=blend\ndef blend(terms):\n    return _ntl_dep.trace_blend(_ntl_original_blend,terms,LABELS,test.id.values\n")
+          lines.insert(f[0].end_lineno,"\nimport sys as _ntl_dep_sys\n_ntl_dep_sys.path.insert(0,'/kaggle/temp')\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_original_blend=blend\ndef blend(terms):\n    return _ntl_dep.trace_blend(_ntl_original_blend,terms,LABELS,test.id.values)\n")
           modified=''.join(lines);compile(modified,'<native instrumented>','exec')
           eb=es.encode();ls=es.splitlines(True)
           start=sum(len(z.encode()) for z in ls[:n.lineno-1])+n.col_offset
