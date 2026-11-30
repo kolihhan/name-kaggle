@@ -51,7 +51,9 @@ jobs:
               if not traces:
                   log('SALVAGE_OUTCOME',{'score_available':False,'reason':'failed worker did not publish captured NPZ','new_gpu':False,'submission':False})
                   raise SystemExit(0)
-              assert len(traces)==1 and len(capture)==1
+              assert p.returncode==0 and len(traces)==1 and traces[0].name=='trace-000.npz'
+              assert clean.count('DEPENDENCE_BLEND_CAPTURE=')>=1,'capture marker missing'
+              log('TRACE_PROVENANCE',{'marker_present':True,'decoded_head_log_available':bool(capture),'single_trace_index':0,'source_worker':ref})
               p=cmd('datasets','download','nischaydnk/ntl-topic-synthetic-18llms','-f','generations.csv','-p',tmp,'-q')
               assert p.returncode==0
               for f in root.glob('*.zip'):
@@ -67,7 +69,10 @@ jobs:
               with np.load(traces[0],allow_pickle=False) as z:
                   labs=z['labels'].astype(str);base=z['baseline'];alt=z['alternative'];names=z['head_names'].tolist();x=z['active_scores']
                   assert np.array_equal(z['ids'],ids) and set(labs)==set(y) and len(labs)==18
-                  assert names==capture[0]['names'] and x.shape==(len(names),252,18)
+                  assert len(names)>=3 and len(set(names))==len(names) and x.shape==(len(names),252,18)
+                  assert all(isinstance(n,str) and 0<len(n)<=128 for n in names)
+                  if capture:assert len(capture)==1 and names==capture[0]['names']
+                  assert np.isfinite(x).all()
                   assert base.shape==alt.shape==(252,18) and np.isfinite(base).all() and np.isfinite(alt).all()
                   assert np.allclose(base.sum(1),1) and np.allclose(alt.sum(1),1)
                   centered=x-x.mean(2,keepdims=True);centered-=centered.mean(1,keepdims=True)
@@ -78,6 +83,6 @@ jobs:
                   old=labs[base.argmax(1)]==y;new=labs[alt.argmax(1)]==y
                   delta=np.bincount(inv,weights=new.astype(float)-old.astype(float))/18
                   rng=np.random.default_rng(20261130);ci=np.quantile(delta[rng.integers(0,14,size=(2000,14))].mean(1),[.025,.975])
-                  log('SALVAGED_STAGE_RESULT',{'source':'failed worker captured actual native blend, not final output','rows':252,'heads':names,'baseline_BA18':float(old.mean()),'alternative_BA18':float(new.mean()),'delta':float(new.mean()-old.mean()),'CI95':ci.tolist(),'rescues':int((~old&new).sum()),'regressions':int((old&~new).sum()),'sha256':hashlib.sha256(traces[0].read_bytes()).hexdigest(),'screen_pass':bool(new.mean()-old.mean()>=.02 and ci[0]>0),'independent':False,'full_pipeline_complete':False,'promotion':False})
+                  log('SALVAGED_STAGE_RESULT',{'source':'failed worker captured actual native blend, not final output','rows':252,'heads':names,'baseline_BA18':float(old.mean()),'alternative_BA18':float(new.mean()),'delta':float(new.mean()-old.mean()),'CI95':ci.tolist(),'rescues':int((~old&new).sum()),'regressions':int((old&~new).sum()),'sha256':hashlib.sha256(traces[0].read_bytes()).hexdigest(),'screen_pass':bool(new.mean()-old.mean()>=.02 and ci[0]>0),'independent':False,'full_pipeline_complete':False,'promotion':False,'log_head_parity_verified':bool(capture)})
               log('SALVAGE_OUTCOME',{'score_available':True,'new_gpu':False,'submission':False})
           PY
