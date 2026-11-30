@@ -1,3 +1,11 @@
+# 2026-11-30 — Actual official one-shot .729; stop Gemini mask tuning and pivot to architecture
+
+Authenticated [score ledger #46413099219](https://github.com/kolihhan/name-kaggle/actions/runs/46413099219): official #59138476 COMPLETE .729 vs champion #59044358 COMPLETE .730, delta -.001 Public BA, both Private unknown. One-line v29 default V2 em-dash exclusion ablation, fixed candidate SHA f149699ff4ba31c9a3507d3a3c94a21595a8b87d32456f103ee95f6eaaae976c; [one-shot receipt #46351900717](https://github.com/kolihhan/name-kaggle/actions/runs/46351900717), approved diagnostic exception, not independent promotion. Source cells version1 verified, preview 3 rows valid but FAST_COMMIT; three GLM resource slugs blank in donor, control and candidate, exact runtime asset identities/historical versions not proven. Local +.023810 on spent252 did NOT translate to Public gain. Retire exact official intervention; do not tune mask, repeat submission, infer Private performance or assert cause of -.001. Keep .730 public reference. Authenticated GPU remaining 22.11h.
+
+User direction: stop data searching and weak rerankers, use meaningful strong-model architecture experiments. The ModernBERT window probe is currently engineering-only: [46298287695](https://github.com/kolihhan/name-kaggle/actions/runs/46298287695) confirms optional gated call exists, but actual logs have no success marker for full-doc model; no evidence it was used in .730. Do not optimize a dormant component. Next distinguish active prefit ensemble evidence availability and actual complementary model information from aggregate-score reweighting. No new training, official submission, or source search in this update. Do not interpret the latest Public delta as a private-score result.
+
+---
+
 # 2026-11-30 — Retire exact CCR compression reranker; source admission is the bottleneck
 
 [Actual v29 top-k audit #46278596688](https://github.com/kolihhan/name-kaggle/actions/runs/46278596688): post score Top1/2/3/5 .61905/.80556/.86905/.96429, not attainable BA. Kimi .14286/.14286/.28571/.78571 (actual decision .07143), Gemini3.7 .14286/.64286/.85714/1, Terra .42857/.92857/1/1. Correct ranking headroom does not prove independent evidence exists. One-line Gemini mask candidate hash f149699ff4ba31c9a3507d3a3c94a21595a8b87d32456f103ee95f6eaaae976c, DIAGNOSTIC_ONLY, no submission.
