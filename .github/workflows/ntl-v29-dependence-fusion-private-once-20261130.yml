@@ -1,0 +1,183 @@
+name: NTL v29 actual native dependence-tempered fusion one bounded GPU experiment
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-v29-dependence-fusion-private-once-20261130.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-v29-dependence-fusion-once
+  cancel-in-progress: false
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ntl_v29_full18_diagnostic.py
+            scripts/ntl_dependence_tempered_fusion.py
+            scripts/ntl_fable_preservation252_runtime_20261124.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - name: Verify exact source, test observer, launch one private native fusion experiment
+        run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1 numpy pandas
+          python - <<'PY'
+          import os,json,hashlib,httpx,ast,re,tempfile,subprocess
+          from pathlib import Path
+          REF='pablodiegoo/name-that-llm-starter-notebook'
+          PIN='58a7db194e3ec53220911edbd2ab7553f7fc42c40eb998bc68e3c713237cfaa8'
+          DEST='kolihhan/ntl-v29-dependence-fusion-252-20261130'
+          PANEL='nischaydnk/ntl-topic-synthetic-18llms'
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a,timeout=150):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=timeout)
+          q=cmd('quota','--format','json')
+          assert q.returncode==0
+          hrs=[float(str(x['remaining']).rstrip('h')) for x in json.loads(q.stdout) if x.get('resource')=='GPU']
+          assert len(hrs)==1 and hrs[0]>=8
+          log('V29_GPU_QUOTA',{'remaining_hours':hrs[0],'cap_hours':4})
+          listing=cmd('kernels','list','--mine','--search',DEST.split('/')[1],'-v')
+          assert listing.returncode==0
+          if DEST in listing.stdout:
+              log('V29_ALREADY_EXISTS',{'ref':DEST,'no_duplicate':True});raise SystemExit(0)
+          with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as s:
+              s.get('https://www.kaggle.com')
+              hdr={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN'],'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+              def req(route,data):
+                  r=s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr);r.raise_for_status();return r
+              v=req('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':'pablodiegoo','kernelSlug':'name-that-llm-starter-notebook','tab':'output'}).json()
+              vs=req('kernels.KernelsService/ListKernelVersions',{'kernelId':int(v['kernel']['id']),'sortOption':'VERSION_ID','pageSize':200}).json()['items']
+              sel=[x for x in vs if (x.get('version') or {}).get('versionNumber')==29 and (x.get('run') or {}).get('id')]
+              assert len(sel)==1
+              raw=req('kernels.KernelsService/GetKernelSessionSource',{'kernelSessionId':int(sel[0]['run']['id']),'includeOutputIfAvailable':False}).text
+              assert hashlib.sha256(raw.encode()).hexdigest()==PIN
+          nb=json.loads(raw);original=nb['cells'];indices=[i for i,c in enumerate(original) if c['cell_type']=='code']
+          assert len(indices)==13
+          d,sc=indices[0],indices[7]
+          def src(c):return ''.join(c['source'])
+          def code(s):
+              compile(s,'<v29 observer>','exec')
+              return {'cell_type':'code','metadata':{},'execution_count':None,'outputs':[],'source':s.splitlines(True)}
+          def add_after(s,anchor,extra):
+              pat=r'(?m)^([ \t]*)'+re.escape(anchor)+r'[ \t]*$'
+              m=list(re.finditer(pat,s));assert len(m)==1,'ambiguous source anchor: '+anchor
+              a=m[0];return s[:a.end()]+'\n'+'\n'.join(a.group(1)+line for line in extra.splitlines())+s[a.end():]
+          prep=Path('scripts/ntl_fable_preservation252_runtime_20261124.py').read_text()
+          observer=Path('scripts/ntl_v29_full18_diagnostic.py').read_text()
+          compile(prep,'<panel>','exec');compile(observer,'<observer>','exec')
+          fusion=Path('scripts/ntl_dependence_tempered_fusion.py').read_text()
+          compile(fusion,'<fusion observer>','exec')
+          # Pinned native embedded source, exact top-level blend definition.
+          e=indices[6];es=src(original[e]);matches=[]
+          for n in ast.walk(ast.parse(es)):
+              if isinstance(n,ast.Constant) and isinstance(n.value,str) and hashlib.sha256(n.value.encode()).hexdigest()=='3688f1fde4c54002adeca75669ff425800e24f0210c743f80744ab7e1be31998':
+                  matches.append(n)
+          assert len(matches)==1
+          n=matches[0];native=n.value;t=ast.parse(native)
+          f=[v for v in t.body if isinstance(v,ast.FunctionDef) and v.name=='blend']
+          assert len(f)==1 and [v.arg for v in f[0].args.args]==['terms']
+          assert not any(isinstance(v,(ast.Global,ast.Nonlocal)) for v in ast.walk(f[0]))
+          contract=ast.get_source_segment(native,f[0]);assert 'LP' in contract
+          log('NATIVE_BLEND_CONTRACT',{'source':contract,'calls':[l.strip() for l in native.splitlines() if 'blend(' in l][:20]})
+          # Exact original function is preserved and every original call
+          # receives its original return value. No truth available in wrapper.
+          lines=native.splitlines(True)
+          lines.insert(f[0].end_lineno,"\nimport sys as _ntl_dep_sys\n_ntl_dep_sys.path.insert(0,'/kaggle/temp')\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_original_blend=blend\ndef blend(terms):\n    return _ntl_dep.trace_blend(_ntl_original_blend,terms,LP,LABELS,test.id.values)\n")
+          modified=''.join(lines);compile(modified,'<native instrumented>','exec')
+          eb=es.encode();ls=es.splitlines(True)
+          start=sum(len(z.encode()) for z in ls[:n.lineno-1])+n.col_offset
+          end=sum(len(z.encode()) for z in ls[:n.end_lineno-1])+n.end_col_offset
+          em=(eb[:start]+repr(modified).encode()+eb[end:]).decode()
+          compile(em,'<instrumented embedded cell>','exec')
+          assert sum(isinstance(z,ast.Constant) and z.value==modified for z in ast.walk(ast.parse(em)))==1
+          setup=code("import os as _ntl_os, time as _ntl_time, sys as _ntl_sys\n"
+              "from pathlib import Path as _ntl_Path\n"
+              "_ntl_started=_ntl_time.monotonic()\n"
+              "_ntl_os.environ['KAGGLE_IS_COMPETITION_RERUN']='1'\n"
+              "_ntl_Path('/kaggle/temp').mkdir(parents=True,exist_ok=True)\n"
+              "_ntl_Path('/kaggle/temp/ntl_v29_panel.py').write_text("+repr(prep)+")\n"
+              "_ntl_Path('/kaggle/temp/ntl_v29_diag.py').write_text("+repr(observer)+")\n"
+              "_ntl_Path('/kaggle/temp/ntl_dependence_tempered_fusion.py').write_text("+repr(fusion)+")\n"
+              "_ntl_sys.path.insert(0,'/kaggle/temp')\n"
+              "import ntl_v29_panel as _ntl_panel, ntl_v29_diag as _ntl_diag\n")
+          sd=add_after(src(original[d]),'DATA_DIR = next(p for p in CANDIDATES if (p / "train.csv").exists())','DATA_DIR = Path(_ntl_panel.prepare(DATA_DIR))')
+          assert sd.index('DATA_DIR = Path(_ntl_panel.prepare(DATA_DIR))')<sd.index('train_df = pd.read_csv')
+          # Test the exact first-use data contract using a fake filesystem, no donor execution.
+          from types import SimpleNamespace
+          import ast
+          tree=ast.parse(sd)
+          body=tree.body
+          i=next(i for i,n in enumerate(body) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='DATA_DIR' for t in n.targets))
+          assert len(body)>=i+4
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp);original_dir=root/'original';original_dir.mkdir()
+              (original_dir/'train.csv').touch()
+              panel=root/'panel';panel.mkdir()
+              (panel/'train.csv').touch();(panel/'test.csv').touch()
+              class FakePD:
+                  @staticmethod
+                  def read_csv(path):
+                      assert isinstance(path,Path) and path.is_file()
+                      return path.name
+              ns={'Path':Path,'CANDIDATES':[original_dir],'_ntl_panel':SimpleNamespace(prepare=lambda p:str(panel)),'pd':FakePD}
+              # Include precisely original first read statements, not model code.
+              nodes=[n for n in body[i:] if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in ('DATA_DIR','train_df','test_df') for t in n.targets)]
+              assert len(nodes)==4
+              exec(compile(ast.Module(body=nodes,type_ignores=[]),'<v29 path regression>','exec'),ns)
+              assert ns['DATA_DIR']==panel and ns['train_df']=='train.csv' and ns['test_df']=='test.csv'
+          log('V29_DATA_DIR_REGRESSION',{'path_type_preserved':True,'first_train_test_reads_passed':True,'source_sha':PIN})
+          ss=src(original[sc])
+          ss=add_after(ss,'_cur_preds = _cur_sub["model"].astype(str).to_numpy(dtype=object).copy()','_ntl_diag.save_pre_v2(test_df, _cur_sub, LABELS, LOGITS_OUT, _base_lp)')
+          ss=add_after(ss,'_no_gemini_forbid = np.array([_l.startswith("gemini-") for _l in LABELS], dtype=bool)','_ntl_diag.save_pre_typography(test_df, LABELS, _cur_preds, _probs_soft, _soft_penalty, _v30_v2_active, _v1_applied, _post_lp, _v1_sel_mask, _fable_return)')
+          compile(sd,'<patched first data cell>','exec');compile(ss,'<patched scorer cell>','exec')
+          finish=code("_ntl_diag.finish(test_df, pd.read_parquet(OUT_PATH), LABELS, _SPACED_OK, _ntl_started, bool(HAS_FULL_GPU_ASSETS and not FAST_COMMIT and _rc_infer == 0))\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_dep.finish(test_df,LABELS,pd.read_parquet(OUT_PATH).model.astype(str).to_numpy())\n")
+          cells=[setup]
+          for i,c in enumerate(original):
+              if i in (d,sc,e):c=dict(c,source=({d:sd,sc:ss,e:em}[i]).splitlines(True))
+              if c.get('cell_type')=='code':c=dict(c,outputs=[],execution_count=None)
+              cells.append(c)
+              if i==sc:cells.append(finish)
+          assert len(cells)==len(original)+2
+          nb['cells']=cells
+          with tempfile.TemporaryDirectory() as temp:
+              root=Path(temp);prior=root/'prior';prior.mkdir()
+              p=cmd('kernels','pull',REF,'-p',str(prior),'-m')
+              assert p.returncode==0
+              md=json.loads((prior/'kernel-metadata.json').read_text())
+              assert md['id']==REF and md.get('competition_sources')==['name-that-llm']
+              assert len(md.get('model_sources',[]))==8 and len(md.get('dataset_sources',[]))==20 and len(md.get('kernel_sources',[]))==10
+              assert PANEL not in md['dataset_sources']
+              # Known blank resource slots from donor and successful full-GPU control.
+              ds=md['dataset_sources'];mirrors=['jamesliebel/glm53-iq3xxs-segs-a-mirror','jamesliebel/glm53-iq3xxs-segs-b-mirror','jamesliebel/glm53-flash-iq3xxs-segs-mirror']
+              if ds.count('')==3:
+                  assert ds[:3]==['','','']
+                  for ref in mirrors:assert cmd('datasets','files',ref,'-v').returncode==0
+                  md['dataset_sources']=mirrors+ds[3:]
+              else:assert set(mirrors)<=set(ds)
+              assert '' not in md['dataset_sources'] and len(set(md['dataset_sources']))==20
+              mounts={k:md[k] for k in ('model_sources','dataset_sources','kernel_sources','competition_sources')}
+              md.pop('id_no',None)
+              md.update(id=DEST,title=DEST.split('/')[1],code_file='diagnostic.ipynb',is_private=True,enable_gpu=True,enable_internet=False,
+                  dataset_sources=md['dataset_sources']+[PANEL])
+              out=root/'launch';out.mkdir()
+              (out/'diagnostic.ipynb').write_text(json.dumps(nb,ensure_ascii=False))
+              (out/'kernel-metadata.json').write_text(json.dumps(md))
+              log('V29_BUILD',{'source_sha':PIN,'original_code_cells':13,'mutated_source_cells':3,'observer_cells':2,'rows':252,'truth_classes':18,'output_classes':18,'private':True,'historical_mount_versions_verified':False,'mount_manifest_sha':hashlib.sha256(json.dumps(mounts,sort_keys=True).encode()).hexdigest(),'gpu_cap_hours':4,'official_submission':False})
+              log('CPU_PREFLIGHT_SCOPE',{'gpu_launched':False,'official_submission':False,'corrected_builder_compiled':True,'historical_mount_versions_verified':False})
+              prior_status=cmd('kernels','status','kolihhan/ntl-v29-full18-diagnostic-252-pathfix-20261129')
+              assert prior_status.returncode==0 and 'KernelWorkerStatus.COMPLETE' in prior_status.stdout+prior_status.stderr,'full-GPU control not confirmed complete'
+              p=cmd('kernels','push','-p',str(out),'--accelerator','NvidiaTeslaT4','--timeout','14400',timeout=300)
+              if p.returncode:
+                  log('DEPENDENCE_LAUNCH_REJECTED',{'exit':p.returncode,'category':'quota' if 'quota' in (p.stdout+p.stderr).lower() else 'other'})
+                  raise RuntimeError('private GPU retry rejected; no automatic retry')
+              log('V29_PATHFIX_LAUNCH_ACCEPTED',{'ref':DEST,'private':True,'cap_hours':4,'new_neural_training':False,'official_submission':False})
+              status=cmd('kernels','status',DEST)
+              log('DEPENDENCE_WORKER',{'exit':status.returncode,'status':re.findall(r'KernelWorkerStatus[.][A-Z_]+',status.stdout+status.stderr)})
+
+          PY
