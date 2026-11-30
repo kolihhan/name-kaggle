@@ -83,12 +83,41 @@ jobs:
           f=[v for v in t.body if isinstance(v,ast.FunctionDef) and v.name=='blend']
           assert len(f)==1 and [v.arg for v in f[0].args.args]==['terms']
           assert not any(isinstance(v,(ast.Global,ast.Nonlocal)) for v in ast.walk(f[0]))
-          contract=ast.get_source_segment(native,f[0]);assert 'LP' in contract
+          contract=ast.get_source_segment(native,f[0]);assert 'sum(terms.values())' in contract and 'P_l24 = blend(LP)' in native
           log('NATIVE_BLEND_CONTRACT',{'source':contract,'calls':[l.strip() for l in native.splitlines() if 'blend(' in l][:20]})
+          # Exercise actual extracted donor function with explicit mock globals.
+          import numpy as np
+          from types import SimpleNamespace
+          import importlib.util
+          sp=importlib.util.spec_from_file_location('dep','scripts/ntl_dependence_tempered_fusion.py')
+          dep=importlib.util.module_from_spec(sp);sp.loader.exec_module(dep)
+          rng=np.random.default_rng(20261130)
+          x=rng.normal(size=(252,18));y=rng.normal(size=(252,18))
+          terms={'a':x.copy(),'b':x.copy(),'c':y.copy(),'zero':np.zeros_like(x)}
+          def softmax(x):
+              z=np.exp(x-x.max(1,keepdims=True));return z/z.sum(1,keepdims=True)
+          ns={'np':np,'specs':[{'name':k,'w':1.0} for k in terms],
+              'a':SimpleNamespace(tfidf_w=0.,distort_w=0.,svc_w=0.,sk_div=False,comp_w=0.,mbert_mode='prob_blend',mbert_share=0.),
+              'COMP_P':None,'MBERT_P':None,'rowsoftmax':softmax}
+          exec(compile(contract,'<actual donor blend>','exec'),ns)
+          orig=ns['blend'];base=orig(terms)
+          snapshot={k:v.copy() for k,v in terms.items()}
+          with tempfile.TemporaryDirectory() as tmp:
+              dep.ROOT=Path(tmp)
+              ret=dep.trace_blend(orig,terms,[str(i) for i in range(18)],[str(i) for i in range(252)])
+              assert np.array_equal(ret,base) and all(np.array_equal(v,snapshot[k]) for k,v in terms.items())
+              files=list(dep.ROOT.glob('trace-*.npz'));assert len(files)==1
+              with np.load(files[0],allow_pickle=False) as z:
+                  assert np.array_equal(z['baseline'],base)
+                  assert np.isclose(z['weights'].sum(),z['adjusted'].sum())
+                  assert z['adjusted'][0]/z['weights'][0] < z['adjusted'][2]/z['weights'][2]
+                  assert not np.allclose(z['alternative'],base)
+                  assert np.allclose(z['alternative'].sum(1),1)
+          log('NATIVE_BLEND_REGRESSION',{'actual_donor_function':True,'return_bitwise_equal':True,'input_unchanged':True,'duplicate_discount':True,'norm_sum_preserved':True,'gpu_launched':False})
           # Exact original function is preserved and every original call
           # receives its original return value. No truth available in wrapper.
           lines=native.splitlines(True)
-          lines.insert(f[0].end_lineno,"\nimport sys as _ntl_dep_sys\n_ntl_dep_sys.path.insert(0,'/kaggle/temp')\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_original_blend=blend\ndef blend(terms):\n    return _ntl_dep.trace_blend(_ntl_original_blend,terms,LP,LABELS,test.id.values)\n")
+          lines.insert(f[0].end_lineno,"\nimport sys as _ntl_dep_sys\n_ntl_dep_sys.path.insert(0,'/kaggle/temp')\nimport ntl_dependence_tempered_fusion as _ntl_dep\n_ntl_original_blend=blend\ndef blend(terms):\n    return _ntl_dep.trace_blend(_ntl_original_blend,terms,LABELS,test.id.values\n")
           modified=''.join(lines);compile(modified,'<native instrumented>','exec')
           eb=es.encode();ls=es.splitlines(True)
           start=sum(len(z.encode()) for z in ls[:n.lineno-1])+n.col_offset
