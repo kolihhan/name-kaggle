@@ -1,3 +1,5 @@
+**Active research direction (2026-12-02):** Follow the latest owner decision at the top of `RULES.md`: build independent attribution architectures, no .730 champion patches. Plan adequate training before GPU use; treat compute-limited experiments only as evidence about the exact recipe.
+
 # Repository Agent Instructions
 
 **Current training authorization:** Read the 2026-12-01 owner approval at the top of `RULES.md` before applying any historical NO NEW TRAINING text. Controlled NTL training is allowed; the absolute prohibition is retired. No blanket permission for paid compute, raw-data sharing, submissions, or training on other competitions.
