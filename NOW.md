@@ -1,3 +1,11 @@
+# 2026-12-01 — Competitive-scale frozen 14B token readout completed, failed advancement
+
+[Actual owner T4 #46646263232](https://github.com/kolihhan/name-kaggle/actions/runs/46646263232) SUCCESS, stop confirmed. Qwen3-14B-Base NF4 pinned 0b0bd3732e2c374d483664439ea334928b65f304, 5120 hidden, 40 layers, 2699 rows/355688 valid tokens, extraction 1063.29s, peak8.159GiB, frozen backbone. Matched FP32 heads 662674 parameters, 1080 steps/17272 exposures each. C0 .211111, token distribution C1 .266667, paired +.055556 CI [.011111,.101852], 82 rescue/52 regress. C1 below lexical .277778 (delta -.011111), fails .45/+ .10 advancement. No readout sweeps. Prior 4B #46642065348 extracted 2699 rows/355688 tokens/265.95s/3.746GiB but head RuntimeError (exact cause redacted), no valid score, T4 stopped; owner requested competitive-scale rather than rerun small model.
+
+This does not test trainable 14B adapters. Owner approved actual 14B QLoRA after this result. One bounded owner T4 run, no paid fallback, no Kaggle GPU/submission. Need realistic full-data exposure and memory/runtime checks before committing accelerator budget; no small-backbone fallback. Public .730, private unknown. All local evidence spent DEV.
+
+---
+
 # 2026-12-01 — Prompt-centered training actual result, exact objective failed
 
 [Actual owner Colab T4 #46632030514](https://github.com/kolihhan/name-kaggle/actions/runs/46632030514) SUCCESS, GPU stop confirmed. Original #46613199851 failed CPU NumPy keepdim argument, no GPU, corrected mathematically identical broadcasting. Fixed group schedule 540 updates / 6477 exposures per arm; C0 .329630, C1 .355556, paired +.025926, 61 rescue/47 regress, CI [-.012963,.064861]. Peaks 2.475GiB, total train+eval 2808.22s, allocation ~49min. C1 vs lexical .277778 +.077778. Failed frozen .45/+ .10/positive CI gate. No coefficient, group-size or epoch sweep. Prefix .364815 remains best same-fold descriptive result, not independent, not a statistically verified superiority over C1. Three training recipes failed advancement, CE control repeatedly ~.33. Stop 1.7B loss-only changes; investigate stronger backbone and token-level identity representations with matched control, bounded cost. No new Kaggle GPU, submission or checkpoint retained. Public .730, private unknown.
