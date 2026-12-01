@@ -75,7 +75,8 @@ def schedule(tr):
     return epochs
 
 def centered(z):
-    return (z*z.shape[0]-z.sum(0,keepdim=True))/(z.shape[0]-1)
+    # Both NumPy and torch broadcast the column sum across rows.
+    return (z*z.shape[0]-z.sum(0))/(z.shape[0]-1)
 
 def cpu_preflight(tr):
     plan=schedule(tr)
