@@ -35,7 +35,11 @@ jobs:
           set -euo pipefail
           test ! -e data/train.csv
           test ! -e data/test.csv
-          python -m pip install -q google-auth==2.43.0 requests==2.32.5 google-colab-cli==0.7.5 kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2
+          python -m pip install -q google-auth==2.43.0 requests==2.32.5 kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2
+          python -m venv /tmp/ntl-identity-cli
+          /tmp/ntl-identity-cli/bin/python -m pip install -q google-colab-cli==0.7.5
+          /tmp/ntl-identity-cli/bin/colab version
+          echo /tmp/ntl-identity-cli/bin >> "$GITHUB_PATH"
           python - <<'PY'
           import os,json,google.auth
           from pathlib import Path
@@ -100,7 +104,7 @@ jobs:
           if command -v colab >/dev/null 2>&1 && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
             if colab --auth adc stop -s "$COLAB_SESSION"; then echo 'IDENTITY_T4_STOP_CONFIRMED'; else echo 'IDENTITY_T4_STOP_NOT_CONFIRMED'; fi
           fi
-          rm -rf /tmp/ntl-identity-private
+          rm -rf /tmp/ntl-identity-private /tmp/ntl-identity-cli
           rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
       - uses: actions/upload-artifact@v4
         if: always()
