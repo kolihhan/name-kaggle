@@ -77,9 +77,18 @@ jobs:
                   assert np.allclose(base.sum(1),1) and np.allclose(alt.sum(1),1)
                   assert hashlib.sha256(traces[0].read_bytes()).hexdigest()=='cea00bd3d0a8e3fc3db1dc451ff26af4362e1bebda95224c3039fbe1174b7604'
                   # Resolution axis is predeclared by model-name family, not learned.
-                  fam=np.array([l.split('-')[0] for l in labs]);families=sorted(set(fam))
-                  assert set(families)=={'claude','gemini','glm','gpt','kimi','qwen'}
-                  yf=np.array([v.split('-')[0] for v in y])
+                  # qwen3.8-max has no hyphen between family and version.
+                  prefixes=('claude','gemini','glm','gpt','kimi','qwen')
+                  def family_of(label):
+                      matches=[p for p in prefixes if str(label).startswith(p)]
+                      if len(matches)!=1:raise ValueError('unknown or ambiguous model family')
+                      return matches[0]
+                  assert family_of('qwen3.8-max')=='qwen'
+                  assert family_of('gpt-6-astra')=='gpt'
+                  fam=np.array([family_of(l) for l in labs]);families=sorted(set(fam))
+                  assert set(families)==set(prefixes)
+                  yf=np.array([family_of(v) for v in y])
+                  log('FAMILY_SCHEMA',{'class_count':len(labs),'family_sizes':{f:int((fam==f).sum()) for f in families}})
                   yi=np.array([list(labs).index(v) for v in y])
                   fi=np.array([families.index(v) for v in yf])
                   # All head values are weighted log evidence, use within-head ranks.
