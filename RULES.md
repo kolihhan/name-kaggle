@@ -1,3 +1,14 @@
+## 2026-12-01 owner approval — controlled NTL training reopened (current; supersedes conflicting historical wording)
+
+The owner explicitly answered "yes" to replacing the blanket NO NEW TRAINING restriction with evidence-driven, budget-bounded controlled training. **For new Name That LLM research only, NO NEW TRAINING is RETIRED as an absolute restriction.** This also resolves the conflict between the Nov17/Nov19 RULES.md approval and older README/EVALUATION_POLICY wording. Historical frozen contracts and their stop decisions are not rewritten.
+
+- Allowed: new supervised heads, task-specific identity encoders, adapter/LoRA or fine-tuning experiments, using official TRAIN only in permitted isolated development environments, or lawfully admitted external training sources. CPU and previously authorized Colab T4 routes may be used; no paid API/compute, unapproved data transfers, or unlimited Kaggle development GPU permission inferred.
+- Before each experiment: freeze hypothesis, matched control, exact admissible data, prompt-group/source isolation, actual optimizer/exposure and compute cap, and stopping criterion. Prefer a strong, adequately trained control rather than repeated under-exposed pilots. Release any allocated remote accelerator and report actual cost and measured results.
+- Research may proceed on historically spent, prompt-disjoint DEV folds without a pristine external panel; never describe these as independent evidence. Source rights, provider terms, no hidden labels/test training, no raw competition data or credentials in public logs/repo, and frozen historical fold rules remain binding.
+- This approval does NOT authorize new official submissions or promote a model without the applicable frozen evidence/score gate. No Public-LB tuning. Preserve .730 attributed public reproduction (#59044358); Private unknown; last authenticated Kaggle GPU 21.41h. Gemma and all other projects' restrictions are unchanged.
+
+---
+
 ## 2026-11-19 owner clarification — separate research permission from promotion evidence
 
 **Do not block NTL research, training, mechanistic CPU/GPU work or a hypothesis-driven one-shot submission solely because a previously unseen 18-class same-row evaluation panel is absent.** That instruction was incorrectly imposed by a previous assistant, and is superseded for new prospective work by the actual 2026-11-17 owner-authorized local sanity-only candidate gate and NTL training exception recorded below. This correction does not rewrite already completed experiments or their frozen stop rules.
