@@ -1,3 +1,11 @@
+# 2026-12-01 — Actual task-specific CE training result; exact screen failed
+
+[Actual owner Colab T4 run #46574461944](https://github.com/kolihhan/name-kaggle/actions/runs/46574461944) SUCCESS, T4 stop confirmed. Qwen3-1.7B QLoRA r8, 810 updates, 6477 presentations, 3 epochs, 2,159 official TRAIN / 540 fold0 validation rows (120/30 prompt groups). Fixed same-row lexical .277778 -> CE .331481 (+.053704, 107 rescue/78 regress, prompt CI [.005556,.107407]), first/last100 CE 4.39583/.86618, peak2.4185GiB, actual train+eval1477.86s; remote allocated ~26.5min. Positive DEV effect but fails .45 absolute and +.10 gain frozen screen. No full-fivefold scale-up of exact CE recipe, no epoch/rank/LR sweep. No saved trained weights, no independent data, no official submission. Public .730 remains, private unknown. No Kaggle GPU consumed; Colab consumption not measured in compute units.
+
+Next reconsider objective and representation: identity inference should distinguish fine-grained sibling models independently of prompt content. Prior 160-step PC-CL underexposed and frozen embedding contrastive negative are not evidence against all task-specific trainable representations. A new objective must be a genuinely distinct mechanism and have adequate exposure plus exact CE control, not relaxed gates. No external source search or unverified output training.
+
+---
+
 # 2026-12-01 — Owner explicitly reopens controlled NTL training
 
 Current authorization: owner answered "yes" to retiring the blanket NO NEW TRAINING restriction in favor of evidence-driven, budget-bounded training. See [RULES.md](RULES.md), [EVALUATION_POLICY.md](EVALUATION_POLICY.md), [README.md](README.md), [AGENTS.md](AGENTS.md) Dec01 addendum. The Nov17/Nov19 RULES.md already allowed bounded NTL training; older contradictory policy language is superseded prospectively. Existing historical negative results and promotion criteria remain intact. No paid compute, unapproved data transfer, unlimited Kaggle development GPU or new submission authorization is inferred.
