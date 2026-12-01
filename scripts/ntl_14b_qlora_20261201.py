@@ -64,7 +64,9 @@ def train(tr,va,labels):
             del out,inputs,ce,target
         torch.nn.utils.clip_grad_norm_(params,1.,error_if_nonfinite=True)
         selected=None
-        if updates==0:
+        if updates==1:
+            # Warmup starts at LR=0; verify the first nonzero-LR update.
+            assert optim.param_groups[0]['lr']>0
             for n,p in bparams:
                 if p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().max().item()>0:
                     selected=p
