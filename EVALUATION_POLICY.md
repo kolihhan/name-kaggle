@@ -1,3 +1,14 @@
+## 2026-12-01 owner approval — controlled NTL training reopened (current; supersedes conflicting historical wording)
+
+The owner explicitly answered "yes" to replacing the blanket NO NEW TRAINING restriction with evidence-driven, budget-bounded controlled training. **For new Name That LLM research only, NO NEW TRAINING is RETIRED as an absolute restriction.** This also resolves the conflict between the Nov17/Nov19 RULES.md approval and older README/EVALUATION_POLICY wording. Historical frozen contracts and their stop decisions are not rewritten.
+
+- Allowed: new supervised heads, task-specific identity encoders, adapter/LoRA or fine-tuning experiments, using official TRAIN only in permitted isolated development environments, or lawfully admitted external training sources. CPU and previously authorized Colab T4 routes may be used; no paid API/compute, unapproved data transfers, or unlimited Kaggle development GPU permission inferred.
+- Before each experiment: freeze hypothesis, matched control, exact admissible data, prompt-group/source isolation, actual optimizer/exposure and compute cap, and stopping criterion. Prefer a strong, adequately trained control rather than repeated under-exposed pilots. Release any allocated remote accelerator and report actual cost and measured results.
+- Research may proceed on historically spent, prompt-disjoint DEV folds without a pristine external panel; never describe these as independent evidence. Source rights, provider terms, no hidden labels/test training, no raw competition data or credentials in public logs/repo, and frozen historical fold rules remain binding.
+- This approval does NOT authorize new official submissions or promote a model without the applicable frozen evidence/score gate. No Public-LB tuning. Preserve .730 attributed public reproduction (#59044358); Private unknown; last authenticated Kaggle GPU 21.41h. Gemma and all other projects' restrictions are unchanged.
+
+---
+
 # Future Candidate Evaluation Policy
 
 > **2026-11-13 prospective score-reference update (no change to frozen evaluation rules).** Official account champion is now **0.683**, Kaggle code submission **58295802** (COMPLETE), verified [read-only receipt #43440969485](https://github.com/kolihhan/name-kaggle/actions/runs/43440969485). The 0.679 reference below is historical as of its Nov 11 addendum; all same-row 18-label, source-transfer, no Public-LB tuning and no-new-training boundaries remain in force. [Exact source and result](artifacts/candidates/areeb8-prefit-only-20261113/OFFICIAL_SCORE.md).
