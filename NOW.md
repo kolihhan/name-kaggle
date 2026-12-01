@@ -1,3 +1,11 @@
+# 2026-12-01 — Rank-transition pilot negative; stop weak-proxy route
+
+[Real CPU pilot #46469682485](https://github.com/kolihhan/name-kaggle/actions/runs/46469682485): exact DistilGPT2 revision f241065e938b44ac52db2c5de82c8bd2fafc76d0, 216 fixed references, 252 spent full18 test texts, 585 windows, actual CPU inference ~44s. Unordered marginal rank .103175 -> conditional rank transitions .067460, delta -.035714, 13 rescue/22 regress, prompt bootstrap CI [-.079365,.007937]; fails fixed screen. RETIRE this exact single-proxy mechanism, no rank-bin/model sweep. Neither method is close to competitive. Does not disprove all token-level likelihood methods. Public .730, Private unknown; no new GPU or submissions.
+
+Next discriminate representational vs inference ceiling using the recovered actual 16-head native trace (SHA cea00bd3d0a8e3fc3db1dc451ff26af4362e1bebda95224c3039fbe1174b7604). Fixed family-level and within-family conditional oracle decomposition on same spent252 rows, no learned weights/routing/thresholds. Motivated by multi-resolution model fingerprinting (https://arxiv.org/abs/2610.28434). Oracle outcomes are not deployable scores; no training, source search, or independent promotion. High remaining sibling oracle misses imply new identity evidence needed; high union oracle implies information is present but a label-free resolver is not established. No official submission.
+
+---
+
 # 2026-12-01 — Retire exact dependence-tempered fusion; test sequential fingerprint signal
 
 [Recovered actual native trace #46468685028](https://github.com/kolihhan/name-kaggle/actions/runs/46468685028): 16 active heads, 252 spent rows, original stage .587302 -> .591270 (+.003968, 1 rescue/0 regress, paired prompt CI [0,.011905]); failed +.02 and strictly positive CI screen. Full pipeline ERROR due missing pre_typography.npz after V1 not applied; no end-to-end result, exact original runtime assets not verified. Capture sha cea00bd3d0a8e3fc3db1dc451ff26af4362e1bebda95224c3039fbe1174b7604; decoded log head parity unavailable. Retire exact dependence discount. No rerun or tuning. Best Public .730, Private unknown, last GPU balance21.41h.
