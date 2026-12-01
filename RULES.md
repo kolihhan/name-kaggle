@@ -1,3 +1,15 @@
+## 2026-12-02 owner decision — independent model research, no champion patches
+
+Owner explicitly stated: "0.73 is champion but maybe not the best , we no patch ok? we build we research" and confirmed "yes" to the independent research principles. This is the prospective active research direction. Preserve previous evidence and all frozen historical contracts.
+
+- Public .730 (#59044358, attributed reproduction) is a competitive reference, NOT the architecture to modify, an optimization target for thresholds, or a mandatory dependency. No champion-specific error specialists, gates, masks, reranking, blending or other patches to that system. Do not build on its predictions or tune against its errors.
+- Build an independently designed attribution system from admissible data, pretrained backbones and original trainable representations/objectives. Self-designed ensembles are permitted when justified as a coherent independent architecture, not patches to borrowed champions. Target >=.760 official performance; private unknown.
+- Research model mechanisms (generation style, token-level evidence, same-family identity, cross-prompt identity transfer), not endless loss/feature tweaks or leaderboard fitting. Use meaningful matched controls and sufficiently trained models. A compute-limited screen may reject its exact recipe but cannot establish a model-family ceiling or substitute for adequate training.
+- Do not run small-model pilots merely to create activity or underexpose large backbones because of a short session limit. Before full training, budget the intended complete exposure and validation, including safe private checkpoint/resume if permitted. If budget cannot support the planned test, state the limitation rather than silently shrinking the science. No new paid compute or Kaggle development GPU authorization; prior data-security, provenance, grouped isolation, independent-evidence and explicit submission boundaries remain.
+- Champion comparison, where honest same-row data are available, is a benchmark only, not a dependency of the independent research design. Existing .730 and earlier submissions remain unchanged. Research can proceed without fitting to champion outputs or creating another external dataset hunt.
+
+---
+
 ## 2026-12-01 owner approval — controlled NTL training reopened (current; supersedes conflicting historical wording)
 
 The owner explicitly answered "yes" to replacing the blanket NO NEW TRAINING restriction with evidence-driven, budget-bounded controlled training. **For new Name That LLM research only, NO NEW TRAINING is RETIRED as an absolute restriction.** This also resolves the conflict between the Nov17/Nov19 RULES.md approval and older README/EVALUATION_POLICY wording. Historical frozen contracts and their stop decisions are not rewritten.
