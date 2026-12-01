@@ -1,3 +1,11 @@
+# 2026-12-01 — StyleDistance exact pilot failed; stop generic frozen representation roulette
+
+[Actual StyleDistance CPU pilot #46569638274](https://github.com/kolihhan/name-kaggle/actions/runs/46569638274): model revision b39ff7f47aabc151a6de19fe438d36ea3d64f4da, 216 official TRAIN references, spent252 publisher test rows, 768-dimensional embeddings, 82.48s CPU. BA18 .130952, sibling AUC .542783, cross-family AUC .667338, top2 .234127, shuffled-reference BA .058532 and sibling AUC .497838. Failed both predeclared thresholds (.50 BA and .65 sibling AUC). RETIRE exact fixed centroid style verifier; no model-size, reference-count, pooling or threshold sweep. No general rejection of authorship-specific encoders.
+
+Strategic boundary: generic frozen embeddings, token-rank proxy, compression verification, and fixed vote/rerank interventions have not produced competitive identity evidence. The .730 attributed public reproduction remains best, Private unknown, last GPU 21.41h. Reusing spent panels cannot create an independent promotion gate. No blind GPU, no new neural training without explicit owner authorization, no new official submission. A new substantial lane must either admit a task-specific prefit identity representation with verifiable provenance and credible cross-source benefit, or revisit the no-training restriction explicitly; do not manufacture activity by testing another generic style encoder.
+
+---
+
 # 2026-12-01 — Hierarchical decoder failed; move to dedicated style representation
 
 [Actual fixed decoder #46568750832](https://github.com/kolihhan/name-kaggle/actions/runs/46568750832): native .587302, family-only .587302 (2/2), conditional backbone-group pairwise .591270 (+.003968, 6 rescue/5 regress, paired prompt CI [-.023810,.035714]); screen failed. RETIRE exact decoder, no votes/threshold/weight search. Oracle head coverage is not a deployable resolver. Fusion, typography, single-proxy rank transitions and this decision-factorization variant all failed their exact screens. Current Public .730, Private unknown, last GPU balance21.41h.
