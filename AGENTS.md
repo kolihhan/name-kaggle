@@ -1,5 +1,7 @@
 # Repository Agent Instructions
 
+**Current training authorization:** Read the 2026-12-01 owner approval at the top of `RULES.md` before applying any historical NO NEW TRAINING text. Controlled NTL training is allowed; the absolute prohibition is retired. No blanket permission for paid compute, raw-data sharing, submissions, or training on other competitions.
+
 This repository is the source of truth for Ko Lih Han's **Name That LLM** Kaggle competition work.
 
 ## Entry order
