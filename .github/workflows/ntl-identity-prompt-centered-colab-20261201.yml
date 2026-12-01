@@ -1,3 +1,4 @@
+# CPU-only preflight compatibility fix 804bfb55; original attempt stopped before T4 allocation.
 name: NTL paired prompt centered identity learning actual owner T4
 on:
   push:
