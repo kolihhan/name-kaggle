@@ -1,3 +1,9 @@
+# Active owner direction (2026-12-02): build independently; no champion patches
+
+Read the current owner decision at the top of `RULES.md`. The existing .730 score is a benchmark only. Research a standalone system with adequate exposure, original identity representations and objectives, matched controls, and legitimate transfer evaluation. Historical doctrine below remains evidence, but any recommendation to patch the champion is superseded. No loosening of anti-leakage, compute, or official submission authorization.
+
+---
+
 # Research Doctrine — Avoid Methodological Lock-In
 
 This file is a durable research rule for Name That LLM. It supplements `AGENTS.md`, `README.md`, `EVALUATION_POLICY.md`, experiment contracts, and result artifacts. Frozen contracts still control any already-running or already-evaluated candidate.
