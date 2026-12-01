@@ -1,3 +1,11 @@
+# 2026-12-01 — Hierarchical decoder failed; move to dedicated style representation
+
+[Actual fixed decoder #46568750832](https://github.com/kolihhan/name-kaggle/actions/runs/46568750832): native .587302, family-only .587302 (2/2), conditional backbone-group pairwise .591270 (+.003968, 6 rescue/5 regress, paired prompt CI [-.023810,.035714]); screen failed. RETIRE exact decoder, no votes/threshold/weight search. Oracle head coverage is not a deployable resolver. Fusion, typography, single-proxy rank transitions and this decision-factorization variant all failed their exact screens. Current Public .730, Private unknown, last GPU balance21.41h.
+
+Next: one dedicated frozen style representation, StyleDistance (NAACL 2025, https://aclanthology.org/2025.naacl-long.436/), not semantic embedding or generic zero-shot LLM judge. Freeze public model revision b39ff7f47aabc151a6de19fe438d36ea3d64f4da; 216 existing length-stratified official reference passages and same spent252 publisher rows, all18 classes. Fixed mean reference cosine score, no fitted classifier or new neural training. Within-family matched author vs incorrect sibling pairwise AUC and standalone BA; compare same-row native .587302 and document reference-label randomization negative control. No fusion or candidate deployment; stop this exact representation if standalone BA <.50 or sibling AUC <.65; no claim of fresh independent transfer. CPU only, no official submissions.
+
+---
+
 # 2026-12-01 — Actual multiresolution result; one fixed conditional inference test
 
 [16-head trace #46566852021](https://github.com/kolihhan/name-kaggle/actions/runs/46566852021) hash cea00bd3d0a8e3fc3db1dc451ff26af4362e1bebda95224c3039fbe1174b7604: native .587302, predicted-label family .805556, family posterior-sum .817460, true-family oracle native .726190, any-head exact oracle .880952, any-head true-family oracle .968254 (8/252 all heads miss), family oracle .960317. Gemini native .500 vs predicted family .946429, GLM .178571 vs family .392857, Kimi .071429 vs family .071429; conditional oracle uses labels and does NOT prove accessible resolver or new information. Singletons trivially hit given correct family. Spent diagnostic only, incomplete end-to-end runtime, no independent validation.
