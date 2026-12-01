@@ -1,3 +1,13 @@
+# 2026-12-01 — Owner explicitly reopens controlled NTL training
+
+Current authorization: owner answered "yes" to retiring the blanket NO NEW TRAINING restriction in favor of evidence-driven, budget-bounded training. See [RULES.md](RULES.md), [EVALUATION_POLICY.md](EVALUATION_POLICY.md), [README.md](README.md), [AGENTS.md](AGENTS.md) Dec01 addendum. The Nov17/Nov19 RULES.md already allowed bounded NTL training; older contradictory policy language is superseded prospectively. Existing historical negative results and promotion criteria remain intact. No paid compute, unapproved data transfer, unlimited Kaggle development GPU or new submission authorization is inferred.
+
+Research direction: build a task-specific trainable identity encoder with adequate balanced exposure; establish a fully trained CE control before changing the loss or introducing episodic same-author verification. Earlier Qwen3-1.7B 160-step CE/contrastive arms only saw 640 presentations and scored .078889/.071667 on a different external cohort; neither establishes a trained-model ceiling. Official-only ModernBERT full fine-tuning .25781 on spent grouped OOF is a negative control, not a basis for repeating that recipe. The new training contract must select a suitable backbone and isolated admissible training partition, fixed grouped split, actual exposure budget, strong same-domain baseline, matched control and kill criterion before allocation. Development evidence is allowed on official TRAIN; no claim of independent transfer from spent data. Do not start another frozen style model/score-fusion sweep.
+
+No new training launched in this authorization update. Public .730 (#59044358), private unknown; last confirmed Kaggle GPU 21.41h. Preserve existing champion. 
+
+---
+
 # 2026-12-01 — StyleDistance exact pilot failed; stop generic frozen representation roulette
 
 [Actual StyleDistance CPU pilot #46569638274](https://github.com/kolihhan/name-kaggle/actions/runs/46569638274): model revision b39ff7f47aabc151a6de19fe438d36ea3d64f4da, 216 official TRAIN references, spent252 publisher test rows, 768-dimensional embeddings, 82.48s CPU. BA18 .130952, sibling AUC .542783, cross-family AUC .667338, top2 .234127, shuffled-reference BA .058532 and sibling AUC .497838. Failed both predeclared thresholds (.50 BA and .65 sibling AUC). RETIRE exact fixed centroid style verifier; no model-size, reference-count, pooling or threshold sweep. No general rejection of authorship-specific encoders.
