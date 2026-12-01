@@ -1,3 +1,11 @@
+# 2026-12-01 — Actual multiresolution result; one fixed conditional inference test
+
+[16-head trace #46566852021](https://github.com/kolihhan/name-kaggle/actions/runs/46566852021) hash cea00bd3d0a8e3fc3db1dc451ff26af4362e1bebda95224c3039fbe1174b7604: native .587302, predicted-label family .805556, family posterior-sum .817460, true-family oracle native .726190, any-head exact oracle .880952, any-head true-family oracle .968254 (8/252 all heads miss), family oracle .960317. Gemini native .500 vs predicted family .946429, GLM .178571 vs family .392857, Kimi .071429 vs family .071429; conditional oracle uses labels and does NOT prove accessible resolver or new information. Singletons trivially hit given correct family. Spent diagnostic only, incomplete end-to-end runtime, no independent validation.
+
+One frozen hierarchical decision test: choose family from unchanged native posterior mass; compare family-only conditional native argmax against fixed within-family group-balanced pairwise preferences (seven predeclared backbone groups, exact ties native posterior). No learned weights or new representation, no tuning. Primary delta >=.02 and prompt bootstrap CI low >0; otherwise retire exact intervention. No new GPU, no training, no submission. Current Public .730, Private unknown, GPU last confirmed21.41h. This is an inference-mechanism hypothesis test, not proof of architectural innovation.
+
+---
+
 # 2026-12-01 — Rank-transition pilot negative; stop weak-proxy route
 
 [Real CPU pilot #46469682485](https://github.com/kolihhan/name-kaggle/actions/runs/46469682485): exact DistilGPT2 revision f241065e938b44ac52db2c5de82c8bd2fafc76d0, 216 fixed references, 252 spent full18 test texts, 585 windows, actual CPU inference ~44s. Unordered marginal rank .103175 -> conditional rank transitions .067460, delta -.035714, 13 rescue/22 regress, prompt bootstrap CI [-.079365,.007937]; fails fixed screen. RETIRE this exact single-proxy mechanism, no rank-bin/model sweep. Neither method is close to competitive. Does not disprove all token-level likelihood methods. Public .730, Private unknown; no new GPU or submissions.
