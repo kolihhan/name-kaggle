@@ -1,0 +1,102 @@
+name: NTL competition-first independent architecture frontier read-only
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-competitive-independent-frontier-20261202.yml]
+permissions: {contents: read}
+jobs:
+  frontier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+          python - <<'PY'
+          import os,csv,io,json,re,hashlib,httpx,subprocess,tempfile
+          from pathlib import Path
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=75)
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          ref0='pablodiegoo/name-that-llm-starter-notebook'
+          # Historical scored v29 non-backbone dependencies, excluding empty unresolved slugs.
+          d0=set('jamesliebel/glm53-iq3xxs-segs-a-mirror jamesliebel/glm53-iq3xxs-segs-b-mirror jamesliebel/glm53-flash-iq3xxs-segs-mirror lightningv08/ntl-olmo2-native24-final-inference-assets crtproduction/name-that-llm-open-pool seyitkaangunes/ntl-extra-api-passages abdullah1afify/ntl-generations dophuchung/ntl-proxy-generations zbigniewkirchner/ntl-qwen3-8b-lora-claude-head dhruvtibarewal/nlm-matched-clean dhruvtibarewal/nlm-offline-wheels lucasboesen/ntl-free-proxy-generations melvindenishl/ntl-open-pool-v13-snapshot nuridudak/ntl-q14-lora-v4 lumibee/ntl-prefixb-full-115 nishantdahal/ntl-handwriting-blend dhruvtibarewal/nlm-l24-adapters-v5 mercurydust/ntllm-chatgpt-a-b prvsiyan/prvsiyans-extended-name-that-llm-dataset pjmathematician/ultrabert-380m-ntl lucasboesen/name-that-llm-glm4-9b-trunc25 lucasboesen/name-that-llm-extract-encoders2 lucasboesen/name-that-llm-electra-large-weights lucasboesen/name-that-llm-desklib-weights lucasboesen/name-that-llm-train-lora24-s7 lucasboesen/name-that-llm-train-tokattn lucasboesen/name-that-llm-train-tokattn2 vnton37nguyn/ntl-train-lora-qwen25-instyle estopadilla/ntl-glm-likelihood-train estopadilla/ntl-glm-prefix-ab'.split())
+          # Scores are authenticated notebook metadata, not titles or inferred leaderboard ranks.
+          refs=[]
+          for sort in ('scoreDescending','dateRun'):
+              p=cmd('kernels','list','--competition','name-that-llm','--sort-by',sort,'--page-size','50','--page','1','-v')
+              log('NTL_FRONTIER_LIST',{'sort':sort,'exit':p.returncode})
+              if p.returncode!=0:continue
+              rows=list(csv.DictReader(io.StringIO(p.stdout.lstrip('\ufeff'))))
+              rr=[str(r.get('ref') or '').strip() for r in rows]
+              rr=[r for r in rr if re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+',r) and not r.startswith('kolihhan/')]
+              refs.extend(rr[:20] if sort=='scoreDescending' else rr[:10])
+          refs=list(dict.fromkeys(refs))
+          assert refs,'PUBLIC_FRONTIER_LIST_UNAVAILABLE'
+          log('NTL_FRONTIER_SCOPE',{'refs':len(refs),'max_source_pulls':12,'min_score_for_source_pull':.70,'new_gpu':False,'training':False,'submission':False})
+          def num(v):
+              if isinstance(v,(int,float)) and not isinstance(v,bool) and 0<=v<=1:return float(v)
+              if isinstance(v,str):
+                  try:
+                      x=float(v)
+                      if 0<=x<=1:return x
+                  except ValueError:pass
+              if isinstance(v,dict):
+                  for k in ('score','value','publicScore','formattedScore','displayScore'):
+                      x=num(v.get(k))
+                      if x is not None:return x
+              return None
+          scored=[]
+          with httpx.Client(follow_redirects=True,timeout=25,headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as s:
+              s.get('https://www.kaggle.com')
+              hdr={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN'],'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+              for ref in refs:
+                  author,slug=ref.split('/')
+                  try:
+                      p=s.post('https://www.kaggle.com/api/i/kernels.LegacyKernelsService/GetKernelViewModel',json={'authorUserName':author,'kernelSlug':slug,'tab':'output'},headers=hdr)
+                      if p.status_code!=200:
+                          log('NTL_FRONTIER_METADATA_BLOCKED',{'ref':ref,'http':p.status_code});continue
+                      v=p.json()
+                      raw=v.get('bestSubmissionScore')
+                      score=num(raw)
+                      log('NTL_FRONTIER_SCORE',{'ref':ref,'bestSubmissionScore':raw,'parsed_score':score,'kernel_id':(v.get('kernel') or {}).get('id')})
+                      if score is not None and score>=.70:scored.append((score,ref))
+                  except (httpx.HTTPError,ValueError,KeyError,TypeError) as e:
+                      log('NTL_FRONTIER_METADATA_BLOCKED',{'ref':ref,'error_type':type(e).__name__})
+          manifests=[]
+          for score,ref in sorted(scored,reverse=True)[:12]:
+              with tempfile.TemporaryDirectory() as d:
+                  p=cmd('kernels','pull',ref,'-p',d,'-m')
+                  meta=Path(d)/'kernel-metadata.json'
+                  if p.returncode or not meta.is_file():
+                      log('NTL_FRONTIER_SOURCE_BLOCKED',{'ref':ref,'score':score,'exit':p.returncode});continue
+                  m=json.loads(meta.read_text())
+                  files=list(Path(d).glob('*.ipynb'))+list(Path(d).glob('*.py'))
+                  if len(files)!=1:continue
+                  raw=files[0].read_bytes()
+                  if files[0].suffix=='.ipynb':
+                      nb=json.loads(raw)
+                      cells=[''.join(c.get('source',[])) for c in nb['cells'] if c.get('cell_type')=='code']
+                  else:cells=[raw.decode('utf-8')]
+                  code='\n'.join(cells)
+                  mounts={k:[str(x) for x in m.get(k,[]) or [] if x] for k in ('dataset_sources','kernel_sources','model_sources')}
+                  asset=set(mounts['dataset_sources']+mounts['kernel_sources'])
+                  overlap=asset&d0
+                  new=asset-d0
+                  markers={k:len(re.findall(v,code,re.I)) for k,v in {'task_specific_adapter':r'load_adapter|PeftModel|adapter_model|lora|safetensors','embedding':r'embedding|encode\(','token_likelihood':r'log_likelihood|loglikelihood|token_logp|log_prob|logsoftmax|log_softmax','ensemble':r'ensemble|blend|weighted','fit':r'\.fit\s*\(|\.backward\s*\(|\.train\s*\('}.items()}
+                  r={'ref':ref,'metadata_public_best':score,'current_source_sha256':hashlib.sha256(raw).hexdigest(),'current_source_version_matches_scored_version':None,'shared_named_nonbackbone_mounts':sorted(overlap),'new_named_nonbackbone_mounts':sorted(new),'base_model_mounts':mounts['model_sources'],'marker_counts_not_execution_proof':markers,'empty_mounts':sum(str(x)=='' for k in mounts for x in m.get(k,[]) or []),'independence_verified':False,'rights_verified':False}
+                  manifests.append(r);log('NTL_FRONTIER_ARCHITECTURE',r)
+          # This is triage only: a novel slug is not an independently trained checkpoint.
+          result={'refs_checked':len(refs),'scored_at_least_070':len(scored),'source_read':len(manifests),'zero_named_mount_overlap_candidates':[{'ref':r['ref'],'score':r['metadata_public_best']} for r in manifests if not r['shared_named_nonbackbone_mounts'] and r['ref']!=ref0],'source_manifest':manifests,'no_checkpoint_download':True,'new_gpu':False,'training':False,'submission':False,'independent_candidate_admitted':False}
+          log('NTL_FRONTIER_SUMMARY', {k:v for k,v in result.items() if k!='source_manifest'})
+          Path('ntl-competitive-frontier.json').write_text(json.dumps(result,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-competitive-frontier-${{ github.run_id }}
+          path: ntl-competitive-frontier.json
+          if-no-files-found: error
+          retention-days: 14
