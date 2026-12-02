@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 import torch
-from ntl_scd_core import collapse_logits, DensityHead, cyclic_context, score_sources
+from ntl_scd_core import collapse_logits, DensityHead, position_reference, token_positions, score_sources
 class TestSCD(unittest.TestCase):
     def test_exact_partition(self):
         z=torch.tensor([[1.,2.,3.,4.]])
@@ -21,8 +21,12 @@ class TestSCD(unittest.TestCase):
         self.assertTrue(torch.allclose(all_scores[:,0],h(x,base,torch.zeros(5,dtype=torch.long)).gather(1,t[:,None]).squeeze(1)))
         self.assertTrue(torch.allclose(h(x,base,y).exp().sum(1),torch.ones(5)))
         self.assertGreater(float(all_scores[1,1].detach()),float(all_scores[1,0].detach()))
-    def test_context_never_crosses_document(self):
-        p=cyclic_context(np.array([0,3,7,8]))
-        self.assertEqual(p.tolist(),[1,2,0,5,6,3,4,7])
-        self.assertEqual(sorted(p.tolist()),list(range(8)))
+    def test_control_is_train_only_and_position_conditioned(self):
+        h=np.array([[1.,2.],[3.,4.],[5.,6.],[100.,200.],[300.,400.]],dtype=np.float32)
+        offsets=np.array([0,2,3,5])
+        self.assertEqual(token_positions(offsets).tolist(),[0,1,0,0,1])
+        r=position_reference(h,offsets,2)
+        np.testing.assert_allclose(r,[[3.,4.],[3.,4.]])
+        h[3:]=1000
+        np.testing.assert_allclose(position_reference(h,offsets,2),r)
 if __name__=='__main__':unittest.main()
