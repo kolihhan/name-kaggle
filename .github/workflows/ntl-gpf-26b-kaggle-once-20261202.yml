@@ -46,10 +46,45 @@ jobs:
           assert len(hrs)==1
           print('GPF_KAGGLE_QUOTA='+json.dumps({'remaining_hours':hrs[0],'max_run_hours':2.5,'required_reserve_hours':2.5}),flush=True)
           assert hrs[0]>=5,'INSUFFICIENT_GPU_RESERVE'
+          # Prior attempt #46809649194 failed before push. Verify absence using
+          # the authenticated owner's paginated inventory, not CLI wording alone.
+          from kaggle.api.kaggle_api_extended import KaggleApi
           status=cmd('kernels','status',ref)
           raw=status.stdout+status.stderr
-          assert not re.search(r'KernelWorkerStatus\.[A-Z_]+',raw),'EXISTING_KERNEL_NO_RETRY'
-          assert re.search(r'404|not found|does not exist',raw,re.I),'KERNEL_ABSENCE_UNVERIFIED'
+          enum=re.findall(r'KernelWorkerStatus\.[A-Z_]+',raw)
+          print('GPF_KAGGLE_INITIAL_STATUS='+json.dumps({'exit':status.returncode,'worker_enum':enum,'not_found_word':bool(re.search(r'404|not found|does not exist',raw,re.I)),'forbidden_word':bool(re.search(r'403|forbidden|permission',raw,re.I))}),flush=True)
+          assert not enum,'EXISTING_KERNEL_NO_RETRY'
+          api=KaggleApi();api.authenticate()
+          seen=set();exhausted=False
+          for page in range(1,31):
+              rows=api.kernels_list(user='kolihhan',page=page,page_size=100)
+              refs=[str(getattr(k,'ref','')) for k in rows]
+              if not refs:
+                  exhausted=True
+                  break
+              assert all(x.startswith('kolihhan/') for x in refs),'OWNER_INVENTORY_INVALID'
+              assert len(set(refs))==len(refs) and not (seen&set(refs)),'INVENTORY_PAGING_AMBIGUOUS'
+              seen.update(refs)
+              assert ref not in seen,'EXISTING_KERNEL_NO_RETRY'
+          assert exhausted and seen,'OWNER_INVENTORY_NOT_EXHAUSTIVE'
+          # Establish that the authenticated listing actually contains private
+          # notebooks, by reading metadata for a known owned private reference.
+          private_verified=False
+          for known in ('kolihhan/ntl-0702-apex-pinned-nov18','kolihhan/ntl-v3-gpu-quota-probe','kolihhan/lightning-0-694-authentic-no-fit-inference'):
+              if known not in seen:continue
+              with tempfile.TemporaryDirectory() as d:
+                  p=cmd('kernels','pull',known,'-p',d,'-m')
+                  meta=Path(d)/'kernel-metadata.json'
+                  if p.returncode==0 and meta.is_file() and json.loads(meta.read_text()).get('is_private') is True:
+                      private_verified=True
+                      break
+          print('GPF_KAGGLE_OWNER_INVENTORY='+json.dumps({'owned_refs':len(seen),'pages_exhausted':exhausted,'private_listing_verified':private_verified,'target_present':ref in seen}),flush=True)
+          assert private_verified,'PRIVATE_OWNER_INVENTORY_UNVERIFIED'
+          # Last direct pull check: never push over an existing accessible ref.
+          with tempfile.TemporaryDirectory() as d:
+              p=cmd('kernels','pull',ref,'-p',d,'-m')
+              assert p.returncode!=0 and not (Path(d)/'kernel-metadata.json').exists(),'EXISTING_KERNEL_NO_RETRY'
+          print('GPF_KAGGLE_ABSENCE_CONFIRMED',flush=True)
           root=Path('scripts')
           names=['ntl_gpf_26b_20261202.py','ntl_identity_ce_20261201.py','train_modernbert_cv.py']
           sources={n:(root/n).read_text() for n in names}
