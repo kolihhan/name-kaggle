@@ -1,3 +1,9 @@
+## 2026-12-02 owner correction — competition-first research
+
+Owner explicitly rejected continuing experiments around .37 local BA: "我们捣鼓再怎么样好 也才 0.37 不要浪费时间". Target >=.760 official performance remains unchanged. Stop weak official-only small-model/feature/loss/backbone/scaling studies as a primary lane. A study with an academically interesting incremental gain is not sufficient justification for compute. First identify the mechanisms and training evidence that put independent systems in the competitive score range; prioritize a complete standalone system, not a champion patch. Existing public .730 remains a benchmark only. Public-code research may inspect high-performing designs and verify new independent task-specific assets; no executing borrowed champion code or using its predictions/weights, no unverified external training, no paid compute, no new official submission without specific approval. No invented equivalence between local and Public BA. A new expensive experiment must have a concrete competitive-strength justification, realistic full-system compute budget, and admissible assets. If none exist, state the real blocking constraint rather than resume .37-level experiments.
+
+---
+
 ## 2026-12-02 owner decision — independent model research, no champion patches
 
 Owner explicitly stated: "0.73 is champion but maybe not the best , we no patch ok? we build we research" and confirmed "yes" to the independent research principles. This is the prospective active research direction. Preserve previous evidence and all frozen historical contracts.
