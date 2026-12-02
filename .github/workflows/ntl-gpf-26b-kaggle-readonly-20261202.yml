@@ -20,9 +20,17 @@ jobs:
           python - <<'PY'
           import subprocess,re,json,tempfile
           from pathlib import Path
-          ref='kolihhan/ntl-gpf-26b-dev-46810538552'
+          refs=['kolihhan/ntl-gpf-26b-private-dev-46810538552','kolihhan/ntl-gpf-26b-dev-46810538552']
           def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
           def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=90)
+          ref=refs[0]
+          for candidate in refs:
+              p=cmd('kernels','status',candidate);s=p.stdout+p.stderr
+              enum=re.findall(r'KernelWorkerStatus[.][A-Z_]+',s)
+              log('GPF_SLUG_PROBE',{'ref':candidate,'exit':p.returncode,'status':enum,'forbidden':bool(re.search(r'403|forbidden|permission',s,re.I))})
+              if p.returncode==0 and enum:
+                  ref=candidate
+                  break
           p=cmd('kernels','status',ref);s=p.stdout+p.stderr
           status=re.findall(r'KernelWorkerStatus[.][A-Z_]+',s)
           log('GPF_ACTUAL_WORKER',{'ref':ref,'exit':p.returncode,'status':status,'forbidden':bool(re.search(r'403|forbidden|permission',s,re.I)),'not_found':bool(re.search(r'404|not found',s,re.I))})
