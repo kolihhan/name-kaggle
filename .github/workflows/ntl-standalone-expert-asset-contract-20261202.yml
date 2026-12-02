@@ -70,36 +70,10 @@ jobs:
                                   v=j.get(k)
                                   if v is not None and len(json.dumps(v))<=3500:fields[k]=v
                       except ValueError:pass
-                      license_excerpt=raw[:2400] if re.search(r'(?i)(^|/)LICENSE[^/]*[.](txt|md)
-                  desc=str(metadata.get('description') or '')
-                  result={'role':role,'ref':ref,'metadata_exit':0 if metadata else 1,'file_list_exit':f.returncode,'licenses':licenses,'dataset_id':metadata.get('id'),'files_total':len(listing),'file_names':names[:100],'outer_metadata_keys':outer_keys,'metadata_keys':sorted(metadata),'file_csv_keys':list(listing[0]) if listing else [],'public_description_excerpt':desc[:1800],'description_sha256':hashlib.sha256(desc.encode()).hexdigest(),'manifests':docs,'weights_downloaded':False,'rights_and_training_provenance_verified':False}
-                  out.append(result);log('NTL_EXPERT_CONTRACT',result)
-          # Inspect original training-source notebook, not the full scoring notebook.
-          for ref in ['vnton37nguyn/ntl-train-lora-qwen25-instyle','lucasboesen/name-that-llm-train-tokattn2']:
-              with tempfile.TemporaryDirectory() as d:
-                  p=cmd('kernels','pull',ref,'-p',d,'-m')
-                  files=list(Path(d).glob('*.ipynb'))+list(Path(d).glob('*.py'))
-                  if p.returncode or len(files)!=1:
-                      log('NTL_EXPERT_TRAINING_SOURCE',{'ref':ref,'exit':p.returncode,'read':False});continue
-                  raw=files[0].read_bytes()
-                  if files[0].suffix=='.ipynb':
-                      j=json.loads(raw);code='\n'.join(''.join(c.get('source',[])) for c in j.get('cells',[]) if c.get('cell_type')=='code')
-                  else:code=raw.decode(errors='replace')
-                  metadata=json.loads((Path(d)/'kernel-metadata.json').read_text())
-                  log('NTL_EXPERT_TRAINING_SOURCE',{'ref':ref,'read':True,'sha256':hashlib.sha256(raw).hexdigest(),'dataset_sources':metadata.get('dataset_sources',[]),'model_sources':metadata.get('model_sources',[]),'kernel_sources':metadata.get('kernel_sources',[]),'training_markers':{k:len(re.findall(v,code,re.I)) for k,v in {'official_train':r'train[.]csv','fold':r'groupkfold|stratifiedgroupkfold|fold_id','contrastive':r'contrastive|infonce','classification':r'cross_entropy|SequenceClassification','generation':r'CausalLM|SFTTrainer','adapter':r'LoraConfig|PeftModel'}.items()},'execution':False})
-          log('NTL_EXPERT_SUMMARY',{'datasets_checked':len(out),'metadata_read':sum(x['metadata_exit']==0 for x in out),'file_lists_read':sum(x['file_list_exit']==0 for x in out),'manifest_count':sum(len(x['manifests']) for x in out),'admitted':0,'scope':'metadata_and_original_training_source_only','gpu':False,'training':False,'submission':False})
-          Path('expert-contracts.json').write_text(json.dumps(out,sort_keys=True))
-          PY
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ntl-expert-contracts-${{ github.run_id }}
-          path: expert-contracts.json
-          if-no-files-found: error
-          retention-days: 14
-,n) else None
+                      license_excerpt=raw[:2400] if Path(n).name.upper().startswith('LICENSE') else None
                       docs.append({'name':n,'sha256':sha(q[0]),'top_keys':keys,'fields':fields,'license_excerpt':license_excerpt,'text_only_no_code_execution':True})
                   desc=str(metadata.get('description') or '')
-                  result={'role':role,'ref':ref,'metadata_exit':0 if metadata else 1,'file_list_exit':f.returncode,'licenses':licenses,'dataset_id':metadata.get('id'),'files_total':len(listing),'file_names':names[:100],'metadata_keys':sorted(metadata),'description_sha256':hashlib.sha256(desc.encode()).hexdigest(),'manifests':docs,'weights_downloaded':False,'rights_and_training_provenance_verified':False}
+                  result={'role':role,'ref':ref,'metadata_exit':0 if metadata else 1,'file_list_exit':f.returncode,'licenses':licenses,'dataset_id':metadata.get('id'),'files_total':len(listing),'file_names':names[:100],'outer_metadata_keys':outer_keys,'metadata_keys':sorted(metadata),'file_csv_keys':list(listing[0]) if listing else [],'public_description_excerpt':desc[:1800],'description_sha256':hashlib.sha256(desc.encode()).hexdigest(),'manifests':docs,'weights_downloaded':False,'rights_and_training_provenance_verified':False}
                   out.append(result);log('NTL_EXPERT_CONTRACT',result)
           # Inspect original training-source notebook, not the full scoring notebook.
           for ref in ['vnton37nguyn/ntl-train-lora-qwen25-instyle','lucasboesen/name-that-llm-train-tokattn2']:
