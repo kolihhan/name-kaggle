@@ -36,10 +36,11 @@ def align(a,b):
         off,feat=item
         w=np.maximum(0.,np.minimum(edges[1:,None],off[None,:,1])-np.maximum(edges[:-1,None],off[None,:,0]))
         denom=w.sum(axis=1)
-        assert np.all(denom>0),'EMPTY_ALIGNED_BIN'
-        return (w@feat)/denom[:,None]
+        observed=denom>0
+        means=np.divide(w@feat,denom[:,None],out=np.zeros((BINS,5)),where=observed[:,None])
+        return np.concatenate([means,observed[:,None].astype(float)],axis=1)
     z=np.concatenate([bin_one(a),bin_one(b)],axis=1).astype(np.float32)
-    assert z.shape==(BINS,10) and np.isfinite(z).all()
+    assert z.shape==(BINS,12) and np.isfinite(z).all()
     return z
 
 def alignment_unit():
@@ -48,10 +49,9 @@ def alignment_unit():
     b=np.array([[5.,4.,3.,2.,1.],[0.,1.,2.,3.,4.]])
     z=align((off,a),(off,b))
     assert np.allclose(z[:16,:5],a[0]) and np.allclose(z[16:,:5],a[1])
-    assert np.allclose(z[:16,5:],b[0]) and np.allclose(z[16:,5:],b[1])
-    try:align((np.array([[0,1],[31,32]]),a),(off,b))
-    except AssertionError as e:assert str(e)=='EMPTY_ALIGNED_BIN'
-    else:raise AssertionError('MISSING_BINS_NOT_REJECTED')
+    assert np.allclose(z[:16,6:11],b[0]) and np.allclose(z[16:,6:11],b[1])
+    g=align((np.array([[0,1],[31,32]]),a),(off,b))
+    assert np.all(g[1:31,:6]==0) and np.all(g[:,11]==1) and g[0,5]==g[-1,5]==1
     print('IDENTITY_GPF_ALIGNMENT_UNIT=PASS',flush=True)
 
 def token_features(logits,ids,width):
@@ -132,7 +132,7 @@ def permute(x,rng):
     return np.take_along_axis(x,ix[:,:,None],axis=1)
 
 def head_unit():
-    x=np.arange(2*BINS*10).reshape(2,BINS,10)
+    x=np.arange(2*BINS*12).reshape(2,BINS,12)
     z=permute(x,np.random.default_rng(SEED))
     assert not np.array_equal(z,x) and np.array_equal(np.sort(x,axis=1),np.sort(z,axis=1))
     assert np.array_equal(z[:,:,1]-z[:,:,0],np.ones((2,BINS)))
@@ -144,7 +144,7 @@ def build_head():
     class Head(nn.Module):
         def __init__(self):
             super().__init__()
-            self.first=nn.Conv1d(10,64,3,padding=1)
+            self.first=nn.Conv1d(12,64,3,padding=1)
             self.mid=nn.Conv1d(64,64,3,padding=1)
             self.last=nn.Conv1d(64,64,3,padding=1)
             self.act=nn.GELU();self.cls=nn.Linear(192,18)
@@ -186,10 +186,33 @@ def fit(x,y,xt,ordered):
     print('IDENTITY_GPF_ARM_DONE='+json.dumps(report),flush=True)
     return scores.argmax(1),ablated.argmax(1),report
 
+def offset_preflight(texts,info):
+    from transformers import AutoTokenizer
+    all_offsets=[]
+    for spec in info:
+        tok=AutoTokenizer.from_pretrained(spec['model'],revision=spec['revision'],use_fast=True,trust_remote_code=False)
+        assert tok.is_fast
+        offsets=[]
+        for i in range(0,len(texts),64):
+            batch=tok(texts[i:i+64],truncation=True,max_length=MAXLEN,add_special_tokens=False,return_offsets_mapping=True)
+            for off in batch['offset_mapping']:
+                o=np.asarray(off[1:],dtype=np.int32).reshape(-1,2)
+                o=o[o[:,1]>o[:,0]]
+                assert len(o)>0,'SHORT_UNSCORABLE_TEXT'
+                offsets.append(o)
+        assert len(offsets)==len(texts)
+        all_offsets.append(offsets)
+    missing=[0,0]
+    for a,b in zip(*all_offsets):
+        z=align((a,np.ones((len(a),5))),(b,np.ones((len(b),5))))
+        missing[0]+=int((z[:,5]==0).sum());missing[1]+=int((z[:,11]==0).sum())
+    print('IDENTITY_GPF_OFFSET_PREFLIGHT='+json.dumps({'rows':len(texts),'missing_bins_per_proxy':missing,'total_bins_per_proxy':len(texts)*BINS}),flush=True)
+
 def main():
     tr,va,labels=split(Path(sys.argv[1]));alignment_unit();head_unit()
     info=provenance()
     if len(sys.argv)>2 and sys.argv[2]=='--preflight':
+        offset_preflight(tr.text.astype(str).tolist()+va.text.astype(str).tolist(),info)
         Path(sys.argv[3]).write_text(json.dumps(info,sort_keys=True))
         print('IDENTITY_GPF_DATA_OK='+json.dumps({'train_rows':len(tr),'valid_rows':len(va),'classes':len(labels)}),flush=True)
         return
@@ -199,12 +222,17 @@ def main():
     base=lexical(tr,va)
     a,ar=extract(texts,info[0],0);b,br=extract(texts,info[1],1)
     z=np.stack([align(u,v) for u,v in zip(a,b)])
-    assert z.shape==(2699,BINS,10)
+    assert z.shape==(2699,BINS,12)
     del a,b,texts;gc.collect()
-    print('IDENTITY_GPF_ALIGNED='+json.dumps({'rows':len(z),'bins':BINS,'channels':10}),flush=True)
+    print('IDENTITY_GPF_ALIGNED='+json.dumps({'rows':len(z),'bins':BINS,'channels':12}),flush=True)
     x=z[:len(tr)];xt=z[len(tr):]
-    mu=x.mean((0,1));sd=x.std((0,1)).clip(min=1e-6)
-    x=np.clip((x-mu)/sd,-8,8).astype(np.float32);xt=np.clip((xt-mu)/sd,-8,8).astype(np.float32)
+    x=x.copy();xt=xt.copy()
+    for start in (0,6):
+        sl=slice(start,start+5);m=x[:,:,start+5]>0;mt=xt[:,:,start+5]>0
+        assert m.any() and mt.any()
+        mu=x[:,:,sl][m].mean(0);sd=x[:,:,sl][m].std(0).clip(min=1e-6)
+        x[:,:,sl]=np.where(m[:,:,None],np.clip((x[:,:,sl]-mu)/sd,-8,8),0)
+        xt[:,:,sl]=np.where(mt[:,:,None],np.clip((xt[:,:,sl]-mu)/sd,-8,8),0)
     y=np.array([labels.index(k) for k in tr.model],dtype=np.int64)
     a,_,a_info=fit(x,y,xt,False);b,sh,b_info=fit(x,y,xt,True)
     assert a_info['parameters']==b_info['parameters']
@@ -214,7 +242,7 @@ def main():
         return r
     p=compare(names[a],names[b]);ab=compare(names[sh],names[b]);lex=compare(base,names[b])
     gate=p['candidate_BA18']>=.45 and p['delta']>=.10 and p['CI95'][0]>1e-9 and ab['delta']>=.05
-    report={'scope':'official_train_fold0_gpf_26b_spent_DEV','provenance':info,'extraction':[ar,br],'alignment':{'rows':2699,'bins':BINS,'channels':10},'arms':[a_info,b_info],'result':p,'order_ablation':ab,'vs_lexical':lex,'source_sha':EXPECTED_TRAIN_SHA256,'fold_fingerprint':EXPECTED_FOLD_FINGERPRINT,'train_rows':len(tr),'valid_rows':len(va),'advance_to_full_fold':bool(gate),'independent':False,'fivefold_complete':False,'promotion':False,'official_submission':False}
+    report={'scope':'official_train_fold0_gpf_26b_spent_DEV','provenance':info,'extraction':[ar,br],'alignment':{'rows':2699,'bins':BINS,'channels':12},'arms':[a_info,b_info],'result':p,'order_ablation':ab,'vs_lexical':lex,'source_sha':EXPECTED_TRAIN_SHA256,'fold_fingerprint':EXPECTED_FOLD_FINGERPRINT,'train_rows':len(tr),'valid_rows':len(va),'advance_to_full_fold':bool(gate),'independent':False,'fivefold_complete':False,'promotion':False,'official_submission':False}
     Path('/content/identity-gpf-26b-aggregate.json').write_text(json.dumps(report,sort_keys=True))
     print('IDENTITY_GPF_RESULT='+json.dumps(report,sort_keys=True),flush=True)
 if __name__=='__main__':main()
