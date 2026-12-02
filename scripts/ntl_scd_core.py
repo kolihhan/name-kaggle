@@ -38,5 +38,18 @@ def score_sources(head, hidden, base, observed, nclass):
     probs = F.log_softmax(base.float()[:, None] + correction, dim=-1)
     return probs.gather(2, observed[:, None, None].expand(-1, nclass, 1)).squeeze(2)
 
-def cyclic_context(offsets):
-    return np.concatenate([np.roll(np.arange(a, b), -((b-a)//2)) for a, b in zip(offsets[:-1], offsets[1:])])
+def token_positions(offsets):
+    return np.concatenate([np.arange(b-a, dtype=np.int16) for a,b in zip(offsets[:-1], offsets[1:])])
+
+def position_reference(hidden, offsets, ntrain_docs):
+    assert 0 < ntrain_docs < len(offsets)
+    sizes = np.diff(offsets[:ntrain_docs+1])
+    assert np.all(sizes > 0)
+    sums = np.zeros((int(sizes.max()), hidden.shape[1]), dtype=np.float64)
+    counts = np.zeros(len(sums), dtype=np.int64)
+    for a,b in zip(offsets[:ntrain_docs], offsets[1:ntrain_docs+1]):
+        n = b-a
+        sums[:n] += np.asarray(hidden[a:b], dtype=np.float32)
+        counts[:n] += 1
+    assert np.all(counts > 0)
+    return (sums / counts[:, None]).astype(np.float32)
