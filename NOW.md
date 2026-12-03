@@ -6,6 +6,8 @@ New numerical diagnostic from [real CPU aggregate #47033388084](https://github.c
 
 New one-run CPU [error decomposition #47053045377](https://github.com/kolihhan/name-kaggle/actions/runs/47053045377) launched. Hypothesis: dominant errors within provider vs across providers. Experiment: identical 252 rows and frozen inference, require counts [124,127,131] and union154, no fit or tuning, 35min cap, aggregate-only per-class/group errors, true-family oracle and mean rescue/regression. Decision: if >=50% of mean errors within-family, prioritize exact sibling signal; otherwise cross-family/source generalization; spent panel limitation applies. Stop on incomplete/drifted output; no promotion. No blind ATLAS GPU retry, no champion patch. External reading: ATLAS, Whodunit, one-shot conditional style likelihood, PiKa919 public progression. New model-quality outcome pending.
 
+External competitor evidence, 2026-11-30 snapshot ([Research Terminal](https://autoresearch-arena.github.io/contests/name-that-llm/), self-reported, not authenticated here): 66 entries, top board .820, public notebook .730. On .725 parent, ModernBERT reader swap .718, native Kimi reader .723, GLM/Kimi gate .722, GLM data .722, two-stack combination .707. Do not infer all encoders or external data fail; these exact recipes and parent interactions failed. Their offline Ramp replay improved while its full public submission scored .715 vs .730 parent, reinforcing transfer uncertainty. No new model run here beyond already-running #47053045377; await its actual class/family error counts before selecting a different mechanism. No paid data/compute, no leaderboard tuning.
+
 ---
 
 # 2026-12-02 — standalone multi-expert inference implementation, engineering only
