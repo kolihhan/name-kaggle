@@ -6,7 +6,7 @@ on:
 # Hypothesis: source-conditioned likelihood resolves encoder top3 ambiguity; competing hypothesis: correlated errors / calibration.
 # Full252 frozen control vs pure restricted raw ATLAS product top3 (no blend, no training, no truth in remote).
 # One authorized Colab T4 only after anonymous public download test, 85min overall cap. No Kaggle GPU or submission.
-# Engineering-only retry: prior run completed 252/252 but CLI venv shadowed scorer Python; same frozen model/cohort/rule.
+# Owner continuation after allocation timeout: one engineering replay, local synthetic scorer preflight, no PATH mutation, 240s allocation cap. Same frozen scientific method.
 # Pass >= .08 BA and group bootstrap lower CI >0; otherwise retire exact verifier, no sweep. Spent panel only.
 permissions: {contents: read}
 concurrency:
@@ -29,6 +29,7 @@ jobs:
           sparse-checkout: |
             scripts/ntl_standalone_experts.py
             scripts/ntl_top3_atlas_20261203.py
+            scripts/ntl_top3_score_20261203.py
             scripts/ntl_three_expert_real252_20261202.py
             tests/test_ntl_standalone_experts.py
             artifacts/research/ntl-standalone-three-expert-20261202/CONTRACT.md
@@ -44,7 +45,9 @@ jobs:
           umask 077
           python -m pip install -q --no-cache-dir torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -q --no-cache-dir kaggle==2.2.5 six==1.17.0 transformers==4.57.1 huggingface-hub==0.36.0 safetensors==0.6.2 numpy==2.2.6 pandas==2.3.3 scipy==1.15.3 sentencepiece==0.2.1 protobuf==5.29.5 google-auth==2.43.0 requests==2.32.5
-          python -m py_compile scripts/ntl_three_expert_real252_20261202.py scripts/ntl_top3_atlas_20261203.py
+          python -m py_compile scripts/ntl_three_expert_real252_20261202.py scripts/ntl_top3_atlas_20261203.py scripts/ntl_top3_score_20261203.py
+          echo 'f31e91333b75f74dae4becde7dc8f43594b96662ea3ccf01bac30653fe8d10e6  scripts/ntl_top3_score_20261203.py' | sha256sum -c -
+          "${pythonLocation}/bin/python" scripts/ntl_top3_score_20261203.py --self-test
           python -m unittest discover -s tests -p test_ntl_standalone_experts.py
           mkdir -p "$ROOT"/{train,panel,encoders,atlas}
           kaggle competitions download name-that-llm -f train.csv -p "$ROOT/train" -q
@@ -90,8 +93,6 @@ jobs:
           /tmp/ntl-three-cli/bin/python -m pip install -q google-colab-cli==0.7.5
           # CLI environment isolated; the setup-python interpreter retains scientific dependencies.
           "${pythonLocation}/bin/python" -c 'import numpy,pandas,scipy; assert numpy.__version__=="2.2.6" and pandas.__version__=="2.3.3" and scipy.__version__=="1.15.3"; print("NTL_TOP3_SCORER_PREFLIGHT_OK",flush=True)'
-          export PATH="/tmp/ntl-three-cli/bin:$PATH"
-          echo /tmp/ntl-three-cli/bin >> "$GITHUB_PATH"
           /tmp/ntl-three-cli/bin/python - <<'PY'
           import os,json,google.auth
           from pathlib import Path
@@ -104,14 +105,14 @@ jobs:
           print('NTL_THREE_ADC_VALID',flush=True)
           PY
           # Only public publisher panel, frozen candidate predictions, and code go to private Colab.
-          timeout 90 colab --auth adc new -s "$COLAB_SESSION" --gpu T4
+          timeout 240 /tmp/ntl-three-cli/bin/colab --auth adc new -s "$COLAB_SESSION" --gpu T4
           echo 'NTL_TOP3_T4_ALLOCATED'
           printf '%s\n' 'from pathlib import Path' "Path('/content/scripts').mkdir(exist_ok=True)" > "$ROOT/setup.py"
-          timeout 90 colab --auth adc exec -s "$COLAB_SESSION" --timeout 60 -f "$ROOT/setup.py"
+          timeout 90 /tmp/ntl-three-cli/bin/colab --auth adc exec -s "$COLAB_SESSION" --timeout 60 -f "$ROOT/setup.py"
           for f in ntl_standalone_experts.py ntl_top3_atlas_20261203.py; do
-            timeout 90 colab --auth adc upload -s "$COLAB_SESSION" "scripts/$f" "/content/scripts/$f"
+            timeout 90 /tmp/ntl-three-cli/bin/colab --auth adc upload -s "$COLAB_SESSION" "scripts/$f" "/content/scripts/$f"
           done
-          timeout 120 colab --auth adc upload -s "$COLAB_SESSION" "$ROOT/candidates.csv" "/content/candidates.csv" >/dev/null
+          timeout 120 /tmp/ntl-three-cli/bin/colab --auth adc upload -s "$COLAB_SESSION" "$ROOT/candidates.csv" "/content/candidates.csv" >/dev/null
           cat > "$ROOT/remote.py" <<'PY'
           import os,sys,subprocess,json,shutil,zipfile,urllib.request
           from pathlib import Path
@@ -137,42 +138,16 @@ jobs:
               raise SystemExit(p.returncode)
           assert Path('pred_private.csv').is_file() and Path('runtime.json').is_file()
           PY
-          timeout 3650 colab --auth adc exec -s "$COLAB_SESSION" --timeout 3600 -f "$ROOT/remote.py"
-          timeout 90 colab --auth adc download -s "$COLAB_SESSION" /content/pred_private.csv "$ROOT/pred_private.csv" >/dev/null
-          timeout 90 colab --auth adc download -s "$COLAB_SESSION" /content/runtime.json "$ROOT/runtime.json" >/dev/null
+          timeout 3650 /tmp/ntl-three-cli/bin/colab --auth adc exec -s "$COLAB_SESSION" --timeout 3600 -f "$ROOT/remote.py"
+          timeout 90 /tmp/ntl-three-cli/bin/colab --auth adc download -s "$COLAB_SESSION" /content/pred_private.csv "$ROOT/pred_private.csv" >/dev/null
+          timeout 90 /tmp/ntl-three-cli/bin/colab --auth adc download -s "$COLAB_SESSION" /content/runtime.json "$ROOT/runtime.json" >/dev/null
           test -s "$ROOT/pred_private.csv"
           test -s "$ROOT/runtime.json"
-      - name: Score completed private predictions using setup-python interpreter
+      - name: Score completed private predictions using verified standalone evaluator
         run: |
           set -euo pipefail
-          "${pythonLocation}/bin/python" - <<'PY'
-          import os,json
-          from pathlib import Path
-          import numpy as np,pandas as pd
-          root=Path(os.environ['ROOT'])
-          c=pd.read_csv(root/'candidates.csv',dtype=str)
-          y=pd.read_csv(root/'truth.csv',dtype=str)
-          p=pd.read_csv(root/'pred_private.csv',dtype=str)
-          assert tuple(c.id)==tuple(y.id)==tuple(p.id)
-          assert (c[['c0','c1','c2']].to_numpy()==p.prediction.to_numpy()[:,None]).any(1).all()
-          a=c.c0==y.model;b=p.prediction==y.model;d=b.astype(int)-a.astype(int)
-          groups=sorted(y.group.unique());assert len(groups)==14
-          diffs=np.array([d[y.group==g].mean() for g in groups])
-          rng=np.random.default_rng(20261203);ci=np.quantile(diffs[rng.integers(0,14,(20000,14))].mean(1),[.025,.975])
-          r=json.loads((root/'runtime.json').read_text());assert r['rows']==252 and a.sum()==131
-          r.update({'scope':'spent publisher full18 diagnostic only','groups':14,'control_correct':int(a.sum()),'candidate_correct':int(b.sum()),'control_BA':float(a.mean()),'candidate_BA':float(b.mean()),'delta':float(d.mean()),'CI95_cluster':ci.tolist(),'rescues':int((d>0).sum()),'regressions':int((d<0).sum()),'top3_coverage':float((c[['c0','c1','c2']].to_numpy()==y.model.to_numpy()[:,None]).any(1).mean()),'advance':bool(d.mean()>=.08 and ci[0]>0),'per_class':{l:{'control':int(a[y.model==l].sum()),'candidate':int(b[y.model==l].sum())} for l in sorted(y.model.unique())}})
-          Path('top3_aggregate.json').write_text(json.dumps(r,sort_keys=True))
-          print('NTL_TOP3_RESULT='+json.dumps(r,sort_keys=True),flush=True)
-          PY
+          "${pythonLocation}/bin/python" scripts/ntl_top3_score_20261203.py "$ROOT" top3_aggregate.json
           test -s top3_aggregate.json
-      - name: Release remote and remove private working files
-        if: always()
-        run: |
-          if command -v colab >/dev/null 2>&1 && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
-            if colab --auth adc stop -s "$COLAB_SESSION"; then echo 'NTL_THREE_T4_STOP_CONFIRMED'; else echo 'NTL_THREE_T4_STOP_NOT_CONFIRMED'; fi
-          fi
-          rm -rf "$ROOT" /tmp/ntl-three-cli
-          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -180,3 +155,11 @@ jobs:
           path: top3_aggregate.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Release remote and remove private working files
+        if: always()
+        run: |
+          if test -x /tmp/ntl-three-cli/bin/colab && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
+            if timeout 90 /tmp/ntl-three-cli/bin/colab --auth adc stop -s "$COLAB_SESSION"; then echo 'NTL_THREE_T4_STOP_CONFIRMED'; else echo 'NTL_THREE_T4_STOP_NOT_CONFIRMED'; fi
+          fi
+          rm -rf "$ROOT" /tmp/ntl-three-cli
+          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
