@@ -6,6 +6,7 @@ on:
 # Hypothesis: source-conditioned likelihood resolves encoder top3 ambiguity; competing hypothesis: correlated errors / calibration.
 # Full252 frozen control vs pure restricted raw ATLAS product top3 (no blend, no training, no truth in remote).
 # One authorized Colab T4 only after anonymous public download test, 85min overall cap. No Kaggle GPU or submission.
+# Engineering-only retry: prior run completed 252/252 but CLI venv shadowed scorer Python; same frozen model/cohort/rule.
 # Pass >= .08 BA and group bootstrap lower CI >0; otherwise retire exact verifier, no sweep. Spent panel only.
 permissions: {contents: read}
 concurrency:
@@ -69,6 +70,7 @@ jobs:
               labels=z['labels'];p=softmax(z['scores'],axis=-1).mean(1)
           order=np.argsort(-p,axis=1,kind='stable')[:,:3]
           c=labels[order];assert (c[:,0]==truth.model).sum()==131
+          assert int((c==truth.model.to_numpy()[:,None]).any(1).sum())==207,'TOP3_CONTROL_DRIFT'
           inp[['c0','c1','c2']]=c;inp.to_csv(root/'candidates.csv',index=False)
           url='https://www.kaggle.com/api/v1/datasets/download/josephadamski91/ntl-atlas-qwen3-8b-v1'
           with requests.get(url,stream=True,timeout=30) as resp:
@@ -86,9 +88,11 @@ jobs:
           umask 077
           python -m venv /tmp/ntl-three-cli
           /tmp/ntl-three-cli/bin/python -m pip install -q google-colab-cli==0.7.5
+          # CLI environment isolated; the setup-python interpreter retains scientific dependencies.
+          "${pythonLocation}/bin/python" -c 'import numpy,pandas,scipy; assert numpy.__version__=="2.2.6" and pandas.__version__=="2.3.3" and scipy.__version__=="1.15.3"; print("NTL_TOP3_SCORER_PREFLIGHT_OK",flush=True)'
           export PATH="/tmp/ntl-three-cli/bin:$PATH"
           echo /tmp/ntl-three-cli/bin >> "$GITHUB_PATH"
-          python - <<'PY'
+          /tmp/ntl-three-cli/bin/python - <<'PY'
           import os,json,google.auth
           from pathlib import Path
           from google.auth.transport.requests import Request
@@ -136,7 +140,12 @@ jobs:
           timeout 3650 colab --auth adc exec -s "$COLAB_SESSION" --timeout 3600 -f "$ROOT/remote.py"
           timeout 90 colab --auth adc download -s "$COLAB_SESSION" /content/pred_private.csv "$ROOT/pred_private.csv" >/dev/null
           timeout 90 colab --auth adc download -s "$COLAB_SESSION" /content/runtime.json "$ROOT/runtime.json" >/dev/null
-          python - <<'PY'
+          test -s "$ROOT/pred_private.csv"
+          test -s "$ROOT/runtime.json"
+      - name: Score completed private predictions using setup-python interpreter
+        run: |
+          set -euo pipefail
+          "${pythonLocation}/bin/python" - <<'PY'
           import os,json
           from pathlib import Path
           import numpy as np,pandas as pd
@@ -155,6 +164,7 @@ jobs:
           Path('top3_aggregate.json').write_text(json.dumps(r,sort_keys=True))
           print('NTL_TOP3_RESULT='+json.dumps(r,sort_keys=True),flush=True)
           PY
+          test -s top3_aggregate.json
       - name: Release remote and remove private working files
         if: always()
         run: |
