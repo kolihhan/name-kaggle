@@ -118,15 +118,29 @@ jobs:
               pred['external']=external
               truth=t.model.to_numpy(); ok={k:v==truth for k,v in pred.items()}
               ba={k:float(np.mean([v[truth==l].mean() for l in cls])) for k,v in ok.items()}
-              # All five labels have equal support in official Claude subset, validate before clustered contrast.
-              assert len(set(t.model.value_counts()))==1
+              # Actual official subset has 749 rows, not 750. Keep all rows and use macro recall
+              # for both point estimate and prompt-cluster bootstrap, with unequal class support.
               d=ok['combined'].astype(float)-ok['official'].astype(float)
-              groups=sorted(t.prompt_id.unique());gd=np.array([d[t.prompt_id==g].mean() for g in groups])
-              assert all(int((t.prompt_id==g).sum())==5 for g in groups)
-              rng=np.random.default_rng(20261204);ci=np.quantile(gd[rng.integers(0,len(gd),(10000,len(gd)))].mean(1),[.025,.975])
-              write({**r,'status':'COMPLETE','fit':True,'official_rows':len(t),'official_groups':len(groups),'BA':ba,'combined_minus_official':float(d.mean()),'CI95_cluster':ci.tolist(),'rescues':int((d>0).sum()),'regressions':int((d<0).sum()),'advance_data_source':bool(d.mean()>=.08 and ci[0]>0),'per_class':{l:{k:float(v[truth==l].mean()) for k,v in ok.items()} for l in cls}})
+              groups=sorted(t.prompt_id.unique())
+              N=np.array([[np.sum((t.prompt_id.to_numpy()==g)&(truth==l)) for l in cls] for g in groups],dtype=np.int64)
+              D=np.array([[d[(t.prompt_id.to_numpy()==g)&(truth==l)].sum() for l in cls] for g in groups])
+              assert N.sum()==len(t)==749 and len(groups)==150 and N.sum(0).min()>0
+              assert N.max()==1
+              delta=float((D.sum(0)/N.sum(0)).mean())
+              assert np.isclose(delta,ba['combined']-ba['official'])
+              # Persist actual measured point estimates before bootstrap, so post-fit failures cannot hide BA.
+              result={**r,'status':'POINT_ESTIMATES_COMPLETE','fit':True,'official_rows':len(t),'official_groups':len(groups),'official_support':dict(zip(cls,map(int,N.sum(0)))),'BA':ba,'combined_minus_official':delta,'rescues':int((d>0).sum()),'regressions':int((d<0).sum()),'per_class':{l:{k:float(v[truth==l].mean()) for k,v in ok.items()} for l in cls}}
+              write(result)
+              rng=np.random.default_rng(20261204)
+              indices=rng.integers(0,len(groups),(10000,len(groups)))
+              ns=N[indices].sum(1);ds=D[indices].sum(1)
+              assert (ns>0).all()
+              ci=np.quantile((ds/ns).mean(1),[.025,.975])
+              write({**result,'status':'COMPLETE','CI95_cluster':ci.tolist(),'advance_data_source':bool(delta>=.08 and ci[0]>0)})
+
           PY
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: ntl-claude-declared-label-transfer-aggregate
           path: claude_transfer_aggregate.json
