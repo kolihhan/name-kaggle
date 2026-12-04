@@ -25,7 +25,9 @@ jobs:
           set -euo pipefail
           umask 077
           python -m pip install -q torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -q kaggle==2.2.5 six==1.17.0 transformers==5.23.0 safetensors==0.6.2 accelerate==1.11.0
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 transformers==5.23.0 safetensors==0.8.0 accelerate==1.11.0
+          python -m pip check
+          python -c 'import torch,transformers,safetensors,accelerate; print("NTL_GEMMA_DEPENDENCIES_OK",torch.__version__,transformers.__version__,safetensors.__version__,accelerate.__version__)'
           python scripts/ntl_gemma_reader_core_20261204.py
           python - <<'PY'
           import csv,io,json,subprocess,tempfile,zipfile
