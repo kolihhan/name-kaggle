@@ -1,3 +1,9 @@
+# 2026-12-04 — Gemma core validation dependency failure and correction
+
+[Run #47271811269](https://github.com/kolihhan/name-kaggle/actions/runs/47271811269), job 144835959625, failed at pip install (ResolutionImpossible: transformers5.23.0 and safetensors0.6.2 conflict), before core self-test or real checkpoint loading. Transformers5.23.0 requires safetensors>=0.8.0 (release dependency table https://fossies.org/linux/misc/transformers-5.23.0.tar.gz/transformers-5.23.0/src/transformers/dependency_versions_table.py). Corrected pin to 0.8.0, added pip check and explicit import/version preflight. [Corrected run](https://github.com/kolihhan/name-kaggle/actions/runs/47274448549) in_progress; same core and tests, no scientific changes. No new inference, BA, training, GPU or submission. Previous exact checksum/tensor evidence still valid; label order, pooling semantics and base training revision unresolved. .730 reference unchanged.
+
+---
+
 # 2026-12-04 — Gemma checksum passed; independent reader core implementation
 
 [Tensor contract retry #47270170653](https://github.com/kolihhan/name-kaggle/actions/runs/47270170653) completed SUCCESS. Original checksum manifest used ./filename, previous parser rejected slash. Actual final file 168639576 bytes SHA256 dc46b3ea2b63b3a001b224912855302ff8bb3af31e52f0e440fce6dcb82900d4 exact publisher match. 205 LoRA A/B pairs rank16, layers0–29, 20 non-adapter tensors: 8 LayerNorm weight/bias pairs width3840 and ordinary/centered linear heads 18x30720 plus biases. Base observed HF revision 1a2c7729392586f5ecddae8807ee2ef741eabb9a, Apache2, gemma4_unified_text, 48 layers, hidden3840, intermediate15360, first30 compatible config; training revision not verified. Rank8 README incorrect versus actual tensors. No inference or BA.
