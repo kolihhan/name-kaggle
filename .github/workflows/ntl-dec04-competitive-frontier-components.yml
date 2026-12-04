@@ -1,0 +1,84 @@
+name: NTL current competitive frontier and newly exposed model components
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-dec04-competitive-frontier-components.yml]
+permissions: {contents: read}
+jobs:
+  frontier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Read current board and bounded public high-score component manifests
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import csv,io,json,re,subprocess,tempfile,hashlib
+          from pathlib import Path
+          from datetime import datetime,timezone
+          def call(*args):
+              try:
+                  p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=70)
+                  return p.returncode,p.stdout
+              except subprocess.TimeoutExpired:return 124,''
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          comp='name-that-llm'
+          rc,s=call('competitions','leaderboard',comp,'--show')
+          # Public board only; output bounded, never read private standings or user secrets.
+          board={'rc':rc,'lines':s.splitlines()[:15] if rc==0 else []}
+          log('NTL_FRONTIER_BOARD',board)
+          rows={}
+          queries=[]
+          for sort in ('dateRun','voteCount','dateCreated'):
+              rc,s=call('kernels','list','--competition',comp,'--sort-by',sort,'--page-size','100','-v')
+              rr=list(csv.DictReader(io.StringIO(s.lstrip('\ufeff')))) if rc==0 else []
+              queries.append({'sort':sort,'rc':rc,'rows':len(rr),'columns':list(rr[0]) if rr else []})
+              for row in rr:
+                  ref=row.get('ref','')
+                  if re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+',ref):
+                      rows[ref]=row
+          log('NTL_FRONTIER_QUERIES',queries)
+          high=[]
+          for ref,row in rows.items():
+              title=row.get('title','')
+              scores=[float(x) for x in re.findall(r'(?<!\d)0\.(?:7[3-9]|8[0-9])\d{0,2}(?!\d)',title)]
+              if not scores:continue
+              high.append({'ref':ref,'title':title,'claimed_title_score':max(scores),'last_run':row.get('lastRunTime',''),'votes':row.get('totalVotes','')})
+          high.sort(key=lambda x:(x['claimed_title_score'],x['last_run']),reverse=True)
+          # At most six distinct authors, no donor-code execution, no competition data/weights.
+          results=[];authors=set()
+          for item in high:
+              author=item['ref'].split('/')[0]
+              if author in authors:continue
+              authors.add(author)
+              if len(authors)>6:break
+              with tempfile.TemporaryDirectory() as d:
+                  rc,_=call('kernels','pull',item['ref'],'-p',d,'-m')
+                  p=Path(d)/'kernel-metadata.json'
+                  rec={**item,'pull_rc':rc}
+                  if rc==0 and p.is_file():
+                      m=json.loads(p.read_text())
+                      for k in ('dataset_sources','model_sources','kernel_sources'):
+                          rec[k]=m.get(k,[])
+                      # Public source hash only. Identify whether actual artifact types are mounted.
+                      code=Path(d)/str(m.get('code_file',''))
+                      if code.is_file() and code.stat().st_size<10000000:
+                          rec['public_source_sha256']=hashlib.sha256(code.read_bytes()).hexdigest()
+                  results.append(rec)
+          log('NTL_FRONTIER_CANDIDATES',results)
+          out={'checked_utc':datetime.now(timezone.utc).isoformat(),'board':board,'queries':queries,'unique_notebooks':len(rows),'claimed_high_score_titles':high[:30],'component_manifests':results,'scope':'public title claims and mounted dependencies only; no claim of verified individual scores, licenses, model lineage or admission','gpu':False,'training':False,'submission':False}
+          Path('frontier_aggregate.json').write_text(json.dumps(out,sort_keys=True))
+          log('NTL_FRONTIER_RESULT',{'notebooks':len(rows),'high_score_titles':len(high),'pulled_manifests':sum(x['pull_rc']==0 for x in results),'score_claims_are_not_authenticated':True})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-current-frontier
+          path: frontier_aggregate.json
+          if-no-files-found: error
+          retention-days: 14
