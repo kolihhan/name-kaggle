@@ -1,3 +1,9 @@
+# 2026-12-04 — Gemma checksum gate failed; one bounded format diagnostic
+
+[Run #47262253559](https://github.com/kolihhan/name-kaggle/actions/runs/47262253559), job 144804283834, failed at publisher checksum absent or mismatch, before header parsing. Previous script did not log actual digest or manifest format; cannot infer corruption vs parser limitation. One CPU diagnostic retry [47270170653](https://github.com/kolihhan/name-kaggle/actions/runs/47270170653) in_progress records original public manifest and observed checksum, supports relative paths/BSD/reversed/JSON checksum formats, rejects conflicting entries, still requires exact digest equality before inspecting header. No bypass, no inference, GPU, training, submission or new BA. .730 unchanged. If exact digest mismatch persists, quarantine current asset and do not blindly rerun.
+
+---
+
 # 2026-12-04 — Gemma reader exact tensor contract
 
 Owner continued after Claude gate blocker. Launched [Gemma tensor contract](https://github.com/kolihhan/name-kaggle/actions/runs/47262253559), in_progress. Download published final.safetensors and checksum manifest, compare SHA256, parse bounded safetensors JSON header only, inspect ranks, non-LoRA tensor names/shapes, retained layers and base configuration/current revision. No donor code execution, no arbitrary pickle, no training, GPU or scored inference. Base observed revision is not proof of training revision. Need exact head and label order, activation/readout compatibility, source license/provenance prior to evaluation. No new BA; .730 official reference unchanged.
