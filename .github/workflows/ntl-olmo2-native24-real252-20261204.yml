@@ -1,0 +1,145 @@
+name: NTL OLMo2 native24 actual full18 inference
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-olmo2-native24-real252-20261204.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-olmo2-real252
+  cancel-in-progress: false
+jobs:
+  infer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      COLAB_SESSION: ntl-olmo-${{ github.run_id }}
+      GOOGLE_APPLICATION_CREDENTIALS: /tmp/ntl-olmo-adc-${{ github.run_id }}.json
+      ROOT: /tmp/ntl-olmo-private
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ntl_olmo2_native24_real252_20261204.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Exact asset and spent-panel preflight, correct logp parity before GPU
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$ROOT"
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6
+          python - <<'PY'
+          import os,subprocess,json,hashlib,tempfile,shutil
+          from pathlib import Path
+          import pandas as pd
+          root=Path(os.environ['ROOT'])
+          ref='lightningv08/ntl-olmo2-native24-final-inference-assets'
+          prefix='name-that-llm-artifacts/ntl-olmo2-native24-final-inference-assets/'
+          def get(ref,n):
+              with tempfile.TemporaryDirectory() as d:
+                  p=subprocess.run(['kaggle','datasets','download','-d',ref,'-f',n,'-p',d,'--unzip','-q'],capture_output=True,timeout=180)
+                  assert not p.returncode
+                  f=[x for x in Path(d).rglob(Path(n).name) if x.is_file()];assert len(f)==1
+                  dst=root/f[0].name;shutil.copyfile(f[0],dst);return dst
+          for n in ('adapter/adapter_model.safetensors','heads.safetensors','readouts.npz','synthetic_anchors.npz'):get(ref,prefix+n)
+          p=get('nischaydnk/ntl-topic-synthetic-18llms','generations.csv')
+          with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()=='bce34670f4d1170375e7baf85eec5577af4282d5f0ca6cf1573ce46e81c5a45c'
+          t=pd.read_csv(p);blocks=[]
+          for v,ts in {'short':(98,25,65,83,16,61,68),'median':(77,54,99,37),'long':(72,63,87)}.items():
+              for topic in ts:
+                  b=t.loc[(t.version==v)&(t.topic_id==topic)].sort_values('model',kind='stable').copy()
+                  assert len(b)==18 and b.model.nunique()==18
+                  b['group']=v+'|'+str(topic);blocks.append(b)
+          q=pd.concat(blocks,ignore_index=True);assert len(q)==252 and q.model.value_counts().eq(14).all()
+          q['id']=[f'olmo-{i:03d}' for i in range(len(q))]
+          q[['id','text']].to_csv(root/'queries.csv',index=False)
+          q[['id','model','group']].to_csv(root/'truth.csv',index=False)
+          p.unlink()
+          PY
+          python scripts/ntl_olmo2_native24_real252_20261204.py "$ROOT" --preflight
+      - name: One authorized Colab T4, synthetic parity then real panel
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m venv /tmp/ntl-olmo-cli
+          /tmp/ntl-olmo-cli/bin/python -m pip install -q google-colab-cli==0.7.5
+          /tmp/ntl-olmo-cli/bin/python - <<'PY'
+          import os,json,google.auth
+          from pathlib import Path
+          from google.auth.transport.requests import Request
+          d=json.loads(os.environ['COLAB_ADC_JSON'])
+          assert d.get('type')=='authorized_user'
+          p=Path(os.environ['GOOGLE_APPLICATION_CREDENTIALS']);p.write_text(json.dumps(d));p.chmod(0o600)
+          c,_=google.auth.default(scopes=['openid','https://www.googleapis.com/auth/cloud-platform','https://www.googleapis.com/auth/colaboratory'])
+          c.refresh(Request());assert c.valid
+          print('NTL_OLMO_REAL_ADC_OK',flush=True)
+          PY
+          CLI=/tmp/ntl-olmo-cli/bin/colab
+          timeout 240 "$CLI" --auth adc new -s "$COLAB_SESSION" --gpu T4
+          echo 'NTL_OLMO_REAL_T4_ALLOCATED'
+          for f in adapter_model.safetensors heads.safetensors readouts.npz synthetic_anchors.npz queries.csv; do
+            timeout 180 "$CLI" --auth adc upload -s "$COLAB_SESSION" "$ROOT/$f" "/content/$f"
+          done
+          timeout 90 "$CLI" --auth adc upload -s "$COLAB_SESSION" scripts/ntl_olmo2_native24_real252_20261204.py /content/ntl_olmo2_native24_real252_20261204.py
+          cat > "$ROOT/remote.py" <<'PY'
+          import os,sys,subprocess,json
+          from pathlib import Path
+          os.chdir('/content')
+          os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN='1',HF_HUB_DISABLE_TELEMETRY='1',HF_HUB_DISABLE_XET='1',TOKENIZERS_PARALLELISM='false',OMP_NUM_THREADS='2')
+          subprocess.run([sys.executable,'-m','pip','install','-q','transformers==4.57.1','huggingface-hub==0.36.0','accelerate==1.11.0','safetensors==0.6.2','numpy==2.2.6','pandas==2.3.3'],check=True,timeout=450)
+          with open('/content/err_private.log','w') as err:
+              p=subprocess.Popen([sys.executable,'-u','/content/ntl_olmo2_native24_real252_20261204.py','/content'],stdout=subprocess.PIPE,stderr=err,text=True)
+              for line in p.stdout:
+                  if line.startswith('NTL_OLMO_REAL_'):print(line.rstrip(),flush=True)
+              rc=p.wait()
+          if rc:
+              errors=[l.strip().split(':')[0] for l in Path('/content/err_private.log').read_text().splitlines() if l.strip().startswith(('AssertionError','RuntimeError','ValueError','OSError','ImportError','ModuleNotFoundError','TypeError','AttributeError','torch.OutOfMemoryError'))]
+              print('NTL_OLMO_REAL_FAILURE='+json.dumps({'exit':rc,'errors':errors[-8:]}),flush=True)
+              raise SystemExit(rc)
+          assert Path('receipt.json').is_file() and Path('private_scores.npz').is_file()
+          PY
+          timeout 3500 "$CLI" --auth adc exec -s "$COLAB_SESSION" --timeout 3450 -f "$ROOT/remote.py"
+          for f in receipt.json private_scores.npz; do
+            timeout 90 "$CLI" --auth adc download -s "$COLAB_SESSION" "/content/$f" "$ROOT/$f" >/dev/null
+          done
+          python - <<'PY'
+          import os,json,numpy as np,pandas as pd
+          from pathlib import Path
+          root=Path(os.environ['ROOT'])
+          r=json.loads((root/'receipt.json').read_text())
+          assert r['rows']==252 and r['adapter_pairs']==168 and not r['fit'] and not r['submission']
+          t=pd.read_csv(root/'truth.csv',dtype=str)
+          with np.load(root/'private_scores.npz',allow_pickle=False) as z:
+              assert z['ids'].tolist()==t.id.tolist()
+              labels=z['classes'].tolist();s=z['scores']
+          assert s.shape==(252,18) and np.isfinite(s).all() and set(labels)==set(t.model)
+          y=np.array([labels.index(v) for v in t.model])
+          correct=s.argmax(1)==y
+          top3=(s.argsort(1)[:,-3:]==y[:,None]).any(1)
+          g=t.group.unique();assert len(g)==14
+          per=np.array([correct[t.group==v].mean() for v in g])
+          boot=per[np.random.default_rng(20261204).integers(0,14,size=(10000,14))].mean(1)
+          out={**r,'BA':float(correct.mean()),'correct':int(correct.sum()),'CI95':np.quantile(boot,[.025,.975]).tolist(),'top3':float(top3.mean()),'recall':{v:float(correct[y==i].mean()) for i,v in enumerate(labels)},'advance':bool(correct.mean()>=.58),'scope':'spent publisher-declared balanced 252-row full18 diagnostic; no independent identity attestation, no official OOF, no competition score','promotion':False}
+          Path('olmo_aggregate.json').write_text(json.dumps(out,sort_keys=True))
+          print('NTL_OLMO_REAL_RESULT='+json.dumps(out,sort_keys=True),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: olmo-real252-aggregate
+          path: olmo_aggregate.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Release accelerator and erase temporary files
+        if: always()
+        run: |
+          if test -x /tmp/ntl-olmo-cli/bin/colab && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
+            if timeout 90 /tmp/ntl-olmo-cli/bin/colab --auth adc stop -s "$COLAB_SESSION"; then echo 'NTL_OLMO_REAL_T4_STOP_CONFIRMED'; else echo 'NTL_OLMO_REAL_T4_STOP_NOT_CONFIRMED'; fi
+          fi
+          rm -rf "$ROOT" /tmp/ntl-olmo-cli
+          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
