@@ -49,11 +49,28 @@ jobs:
               config=json.loads(get(root,'config.json').read_text())
               sums=get(root,'SHA256SUMS').read_text()
               expected={}
+              def add(name,digest):
+                  key=Path(name.strip().lstrip('*')).name
+                  if not re.fullmatch(r'[a-zA-Z0-9_.-]+',key) or not re.fullmatch(r'[a-fA-F0-9]{64}',digest):return
+                  assert key not in expected or expected[key]==digest.lower(),'conflicting published checksums'
+                  expected[key]=digest.lower()
               for l in sums.splitlines():
-                  m=re.fullmatch(r'([a-fA-F0-9]{64})\s+\*?([^/]+)',l.strip())
-                  if m:expected[m[2]]=m[1].lower()
+                  l=l.strip()
+                  m=re.fullmatch(r'([a-fA-F0-9]{64})\s+\*?(.+)',l)
+                  if m:add(m[2],m[1]);continue
+                  m=re.fullmatch(r'SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})',l,re.I)
+                  if m:add(m[1],m[2]);continue
+                  m=re.fullmatch(r'(.+?)[:\s]+([a-fA-F0-9]{64})',l)
+                  if m:add(m[1],m[2]);continue
+              try:
+                  obj=json.loads(sums)
+                  if isinstance(obj,dict):
+                      for k,v in obj.items():
+                          if isinstance(v,str):add(k,v)
+              except ValueError:pass
               f=get(root,'final.safetensors')
               with f.open('rb') as s:sha=hashlib.file_digest(s,'sha256').hexdigest()
+              log('NTL_GEMMA_CHECKSUM',{'manifest_bytes':len(sums.encode()),'parsed':expected,'observed':sha,'expected':expected.get(f.name),'match':expected.get(f.name)==sha,'manifest_lines_public':sums.splitlines()[:20]})
               assert expected.get(f.name)==sha,'publisher checksum absent or mismatch'
               with f.open('rb') as s:
                   n=struct.unpack('<Q',s.read(8))[0];assert 0<n<=4000000
