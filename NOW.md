@@ -1,3 +1,9 @@
+# 2026-12-04 — Gemma reader exact tensor contract
+
+Owner continued after Claude gate blocker. Launched [Gemma tensor contract](https://github.com/kolihhan/name-kaggle/actions/runs/47262253559), in_progress. Download published final.safetensors and checksum manifest, compare SHA256, parse bounded safetensors JSON header only, inspect ranks, non-LoRA tensor names/shapes, retained layers and base configuration/current revision. No donor code execution, no arbitrary pickle, no training, GPU or scored inference. Base observed revision is not proof of training revision. Need exact head and label order, activation/readout compatibility, source license/provenance prior to evaluation. No new BA; .730 official reference unchanged.
+
+---
+
 # 2026-12-04 — Claude source gate blocked before fit
 
 [Run #47256976342](https://github.com/kolihhan/name-kaggle/actions/runs/47256976342), job 144786604480, completed SUCCESS infrastructure, scientific status BLOCKED_SCHEMA_OR_SERVED_ID. Actual downloads: 16452 passages SHA256 9a68dc362a2fdcbe9bf331b4873be07f75a53a62669d62d2c3ad898163b5d1ad; 2991 prompts SHA256 241b424c88aa6a6413eccb0c1935bb441363b18588119822cc2129e640224445. Passage fields id,model,prompt_id,prompt_source,sample,prompt,text,chars,words,competition_style,stop_reason; prompt fields prompt_id,prompt_source,prompt,texts,median_words. No separate served model field. No fit, BA, GPU, promotion or submission. This is insufficient verification under the frozen gate, NOT evidence that publisher labels are false or that the source cannot transfer. Publisher claims direct Anthropic API and no model substitution; independent returned identity evidence unavailable. Do not silently relax the preregistered gate. Need publisher's request/response provenance or a separately authorized new contract for declared-label DEV use. Official .730 unchanged. Gemma reader .6057 remains publisher-reported; no independent run.
