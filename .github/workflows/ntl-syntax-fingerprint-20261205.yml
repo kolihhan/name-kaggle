@@ -1,0 +1,119 @@
+name: NTL delexicalized syntactic fingerprint CPU falsifier
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-syntax-fingerprint-20261205.yml]
+permissions: {contents: read}
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/train_modernbert_cv.py
+            scripts/run_phase14_public_sparse.py
+            scripts/run_strong_sparse_anchor.py
+            scripts/run_style_baseline.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Fixed grouped CPU comparison
+        run: |
+          set -euo pipefail
+          umask 077
+          root=$(mktemp -d)
+          trap 'rm -rf "$root"' EXIT
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2 scipy==1.15.3 spacy==3.8.7
+          python -m pip install -q https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+          kaggle competitions download name-that-llm -f train.csv -p "$root" -q
+          python - "$root" <<'PY'
+          import sys,json,time,zipfile,hashlib
+          from pathlib import Path
+          import numpy as np,pandas as pd,spacy
+          from scipy import sparse
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.metrics import balanced_accuracy_score
+          from scripts.train_modernbert_cv import build_folds,fold_fingerprint,sha256_file,EXPECTED_TRAIN_SHA256,EXPECTED_FOLD_FINGERPRINT
+          from scripts.run_phase14_public_sparse import build_fold_features,make_svc
+          start=time.monotonic()
+          root=Path(sys.argv[1]);path=root/'train.csv'
+          if not path.exists():
+              with zipfile.ZipFile(root/'train.csv.zip') as z:
+                  members=[n for n in z.namelist() if Path(n).name=='train.csv']
+                  assert len(members)==1
+                  path.write_bytes(z.read(members[0]))
+          assert sha256_file(path)==EXPECTED_TRAIN_SHA256
+          df=build_folds(pd.read_csv(path))
+          assert fold_fingerprint(df)==EXPECTED_FOLD_FINGERPRINT
+          assert len(df)==2699 and df.prompt_id.nunique()==150 and df.model.nunique()==18
+          texts=df.text.astype(str).tolist()
+          nlp=spacy.load('en_core_web_sm',exclude=['ner'])
+          assert nlp.meta['version']=='3.8.0' and 'parser' in nlp.pipe_names and 'tagger' in nlp.pipe_names
+          def views(doc):
+              pos=[]; dep=[]; pair=[]; seq=[]; arcs=[]; tree=[]
+              for sent in doc.sents:
+                  ts=[t for t in sent if not t.is_space]
+                  if not ts:continue
+                  p=[t.pos_ for t in ts]
+                  pos.extend(p);dep.extend(t.dep_ for t in ts);pair.extend(t.pos_+':'+t.dep_ for t in ts)
+                  # No lexical forms or lemma, no document identity, no prompt or label.
+                  q=['BOS']+p+['EOS']
+                  for n in (2,3,4):
+                      seq.extend('~'.join(q[i:i+n]) for i in range(len(q)-n+1))
+                  for t in ts:
+                      h=t.head
+                      d=t.i-h.i;direction='R' if d>0 else 'L' if d<0 else 'S'
+                      gap='0' if not d else '1' if abs(d)==1 else '2-3' if abs(d)<=3 else '4+'
+                      arcs.append(h.pos_+':'+t.dep_+':'+t.pos_+':'+direction+':'+gap)
+                      children=[c for c in t.children if not c.is_space]
+                      children.sort(key=lambda c:c.i)
+                      signature=[('L' if c.i<t.i else 'R')+':'+c.dep_+':'+c.pos_ for c in children]
+                      if signature:
+                          tree.append(t.pos_+'>'+','.join(signature))
+                          for i in range(len(signature)-1):
+                              tree.append(t.pos_+'>'+signature[i]+'|'+signature[i+1])
+              return tuple(' '.join(x) for x in (pos,dep,pair,seq,arcs,tree))
+          parsed=[views(d) for d in nlp.pipe(texts,batch_size=32)]
+          assert len(parsed)==len(df) and all(all(row[i] for i in range(5)) for row in parsed)
+          print('NTL_SYNTAX_PARSE='+json.dumps({'rows':len(parsed),'parser_version':nlp.meta['version'],'elapsed':time.monotonic()-start}),flush=True)
+          y=df.model.to_numpy();groups=df.prompt_id.to_numpy();fold=df.fold_id.to_numpy()
+          arms=['C0_lexical','C1_lexical_bag','C2_lexical_structure','C3_structure_only']
+          pred={a:np.empty(len(df),dtype=object) for a in arms};scores={a:[] for a in arms}
+          def channel(indices,tr,va):
+              xs=[];zs=[]
+              for j in indices:
+                  v=TfidfVectorizer(tokenizer=str.split,token_pattern=None,lowercase=False,min_df=2,sublinear_tf=True,dtype=np.float32,max_features=50000)
+                  xs.append(v.fit_transform([parsed[i][j] for i in tr]).multiply(np.float32(.5)))
+                  zs.append(v.transform([parsed[i][j] for i in va]).multiply(np.float32(.5)))
+              return sparse.hstack(xs,format='csr'),sparse.hstack(zs,format='csr')
+          for f in range(5):
+              tr=np.flatnonzero(fold!=f);va=np.flatnonzero(fold==f)
+              assert not set(groups[tr])&set(groups[va])
+              x,z,_=build_fold_features([texts[i] for i in tr],[texts[i] for i in va])
+              b,bv=channel((0,1,2),tr,va);s,sv=channel((3,4,5),tr,va)
+              pairs=[(x,z),(sparse.hstack((x,b),format='csr'),sparse.hstack((z,bv),format='csr')),(sparse.hstack((x,s),format='csr'),sparse.hstack((z,sv),format='csr')),(s,sv)]
+              for a,(xt,xv) in zip(arms,pairs):
+                  m=make_svc().fit(xt,y[tr]);p=m.predict(xv);pred[a][va]=p;scores[a].append(float(balanced_accuracy_score(y[va],p)))
+              print('NTL_SYNTAX_FOLD='+json.dumps({'fold':f,'scores':{a:scores[a][-1] for a in arms}}),flush=True)
+          ba={a:float(balanced_accuracy_score(y,p)) for a,p in pred.items()}
+          assert abs(ba[arms[0]]-.37485707)<.000001,'BASELINE_REPRODUCTION_DRIFT'
+          labels=np.unique(y);g=np.unique(groups);rng=np.random.default_rng(20261205)
+          idx=rng.integers(0,len(g),size=(5000,len(g)))
+          denominators=np.array([[np.sum((groups==k)&(y==l)) for l in labels] for k in g])
+          def compare(a,b):
+              diff=(pred[a]==y).astype(int)-(pred[b]==y).astype(int)
+              sums=np.array([[np.sum(diff[(groups==k)&(y==l)]) for l in labels] for k in g])
+              d=(sums[idx].sum(axis=1)/denominators[idx].sum(axis=1)).mean(axis=1)
+              return {'delta':ba[a]-ba[b],'CI95':np.quantile(d,[.025,.975]).tolist(),'rescues':int((diff==1).sum()),'regressions':int((diff==-1).sum())}
+          c0=compare(arms[2],arms[0]);c1=compare(arms[2],arms[1])
+          passed=ba[arms[2]]>=.50 and c0['delta']>=.08 and c0['CI95'][0]>0 and c1['delta']>=.03 and c1['CI95'][0]>0
+          print('NTL_SYNTAX_RESULT='+json.dumps({'BA':ba,'folds':scores,'structure_vs_lexical':c0,'structure_vs_bag':c1,'gate':bool(passed),'rows':len(df),'groups':len(g),'fold_fingerprint':EXPECTED_FOLD_FINGERPRINT,'seconds':time.monotonic()-start,'scope':'spent official DEV; unequal feature capacities despite equal channel weights; parser errors possible; no hidden score inference','submission':False,'promotion':False},sort_keys=True),flush=True)
+          PY
