@@ -31,8 +31,9 @@ jobs:
           umask 077
           root=$(mktemp -d)
           trap 'rm -rf "$root"' EXIT
-          python -m pip install -q kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2 scipy==1.15.3 spacy==3.8.7
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2 scipy==1.15.3 spacy==3.8.7 click==8.1.8 typer==0.15.4
           python -m pip install -q https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+          python -c "import spacy; n=spacy.load('en_core_web_sm'); assert n('A test sentence.')[0].pos_"
           kaggle competitions download name-that-llm -f train.csv -p "$root" -q
           python - "$root" <<'PY'
           import sys,json,time,zipfile,hashlib
