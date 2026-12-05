@@ -1,3 +1,9 @@
+# 2026-12-05 — HALvest patch verifier COMPLETE, negative
+
+Authenticated [run #47490255591](https://github.com/kolihhan/name-kaggle/actions/runs/47490255591), job145581116966 SUCCESS; actual pinned public checkpoint revision29cc0dc69fc672b061c9912af99d0e0c4cd6c05c, 1845020382 bytes, 138 admitted tensors via restricted loader, strict encoder/head load and all468 reference/query texts completed. No truncation. Same-weight global pooled BA .0833333 (21/252), local patch BA .0793651 (20/252), delta -.00396825, paired prompt CI95[-.02380952,.01984127], 4 rescues/5 regressions, shuffled label BA .05691964. Frozen gate FALSE. CPU 132.6001s, no GPU/training/submission. Retire exact frozen human-author transfer recipe; does not refute all trainable token-level attribution. Human authorship retrieval success does not establish fine-grained LLM identity transfer. Spent publisher panel, not independent or official hidden score. .730 attributed reproduction, .711 own, .760 goal unchanged.
+
+---
+
 # 2026-12-05 — HALvest pretrained patch-level verification launched
 
 2026-12-05 update: first run #47490128987 failed dependency resolution (click8.1.8/typer0.15.4 vs transformers), before checkpoint or data. Separate CLI venv fixes dependency collision, no change to scientific contract or safe loader; commit 8d75cfb7220ea1301d81cf56e3b05a5eb525ed79, [retry #47490255591](https://github.com/kolihhan/name-kaggle/actions/runs/47490255591) in progress, job145581116966. Authenticated job steps confirm safe checkpoint admission SUCCESS and pinned input download SUCCESS; actual inference/matching IN_PROGRESS. Tensor key parity and final metrics not yet verified. No metric yet.
