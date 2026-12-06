@@ -1,5 +1,7 @@
 # Repository Agent Instructions
 
+> **2026-12-06 routing update for dot and all agents:** Start with [BRANCH_INDEX.md](BRANCH_INDEX.md), then resolve the active research branch's live HEAD and read its latest AGENTS, RULES, NOW, evaluation, doctrine and visibility files. Main is the navigation/archival branch; the dated instructions below describe earlier repository state and are not substitutes for the current research branch's latest owner-approved rules. Preserve all frozen historical contracts and safety boundaries. Do not assume a new experiment or submission is authorized by the branch index.
+
 This repository is the source of truth for Ko Lih Han's **Name That LLM** Kaggle competition work.
 
 ## Entry order
