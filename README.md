@@ -1,5 +1,9 @@
 # Name That LLM — Kaggle
 
+> **2026-12-06 — Current research / dot entry point:** Read [BRANCH_INDEX.md](BRANCH_INDEX.md) first. It indexes all 87 observed branches and identifies the active research branch [`research/ntl-reset-bank-provenance-20261128`](https://github.com/kolihhan/name-kaggle/tree/research/ntl-reset-bank-provenance-20261128). Follow its latest [RULES.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/RULES.md), [NOW.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/NOW.md), actual HEAD and run evidence. The dated score/status sections below are **historical**, not current; the 0.730 attributed reproduction (#59044358) and 0.711 own best are recorded in the active branch, Private unknown. Do not use old observer or training restrictions in preference to newer dated owner-approved rules. No new run or submission authorized by this navigation update.
+
+---
+
 ## NEW verified Kaggle competition submission — WeMM `58244483` (score pending)
 
 **Authenticated one-shot Kaggle entry:** `58244483`, submitted **2026-11-11 16:38:25 UTC / 2026-11-12 00:38 MYT**, status `PENDING`, no Public/Private score yet. [Independent official ledger #43060338073](https://github.com/kolihhan/name-kaggle/actions/runs/43060338073) and [complete preflight + private Notebook + competition submission #43060048662](https://github.com/kolihhan/name-kaggle/actions/runs/43060048662). The private Notebook preview is COMPLETE, but hidden official evaluation has not yet scored.
