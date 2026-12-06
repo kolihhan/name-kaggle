@@ -1,0 +1,94 @@
+name: NTL independent Gemma reader core real checkpoint validation
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-gemma-reader-core-validation-20261204.yml]
+permissions: {contents: read}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ntl_gemma_reader_core_20261204.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Execute synthetic core tests and actual published tensor compatibility checks
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m pip install -q torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 transformers==5.23.0 safetensors==0.8.0 accelerate==1.11.0
+          python -m pip check
+          python -c 'import torch,transformers,safetensors,accelerate; print("NTL_GEMMA_DEPENDENCIES_OK",torch.__version__,transformers.__version__,safetensors.__version__,accelerate.__version__)'
+          python scripts/ntl_gemma_reader_core_20261204.py
+          python - <<'PY'
+          import csv,io,json,subprocess,tempfile,zipfile
+          from pathlib import Path
+          import torch
+          from accelerate import init_empty_weights
+          from safetensors.torch import load_file
+          from transformers import AutoConfig,AutoModel
+          from scripts.ntl_gemma_reader_core_20261204 import Reader,verify,load_heads,install_adapters,READOUT
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def call(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=180)
+              return p.returncode,p.stdout
+          with tempfile.TemporaryDirectory() as t:
+              root=Path(t)
+              rc,_=call('datasets','download','-d','tarunnn123/ntl-gemma4-12b-reader-run5a','-f','final.safetensors','-p',t,'-q')
+              assert rc==0
+              f=list(root.rglob('final.safetensors'))
+              if not f:
+                  for z in root.glob('*.zip'):
+                      with zipfile.ZipFile(z) as q:
+                          members=[v for v in q.namelist() if Path(v).name=='final.safetensors'];assert len(members)==1
+                          import shutil
+                          p=root/'final.safetensors'
+                          with q.open(members[0]) as src,p.open('wb') as dst:shutil.copyfileobj(src,dst)
+                          f.append(p)
+              assert len(f)==1;verify(f[0]);weights=load_file(str(f[0]),device='cpu')
+              reader=Reader().eval()
+              heads={k:v for k,v in weights.items() if not k.startswith('backbone.')}
+              adapters={k:v for k,v in weights.items() if k.startswith('backbone.')}
+              load_heads(reader,heads)
+              assert len(adapters)==410 and len(heads)==20
+              # Real checkpoint finite head evaluation on synthetic activations, not model inference.
+              with torch.inference_mode():
+                  states=[torch.randn(2,4,3840) for _ in READOUT]
+                  logits=reader(states,torch.ones(2,4,dtype=torch.long))
+                  assert logits.shape==(2,18) and torch.isfinite(logits).all()
+              log('NTL_GEMMA_REAL_HEAD_OK',{'head_tensors':len(heads),'adapter_tensors':len(adapters),'synthetic_shape':list(logits.shape),'actual_checkpoint':True,'scientific_inference':False})
+              cfg=AutoConfig.from_pretrained('google/gemma-4-12b',revision='1a2c7729392586f5ecddae8807ee2ef741eabb9a',trust_remote_code=False).text_config
+              cfg.num_hidden_layers=30
+              cfg.layer_types=cfg.layer_types[:30]
+              with init_empty_weights():
+                  backbone=AutoModel.from_config(cfg,trust_remote_code=False)
+              assert len(backbone.layers)==30
+              hooks=install_adapters(backbone,adapters)
+              assert len(hooks)==205
+              for h in hooks:h.remove()
+              log('NTL_GEMMA_REAL_SHAPES_OK',{'matched_modules':len(hooks),'backbone_class':type(backbone).__name__,'meta_only':True})
+              # Public publisher notebook metadata only; never execute or import source code.
+              results=[]
+              for author,query in [('tarunnn123','name that llm'),('tarunnn123','gemma'),('cedricyux','name that llm')]:
+                  rc,s=call('kernels','list','--user',author,'--search',query,'-v')
+                  rr=list(csv.DictReader(io.StringIO(s))) if rc==0 else []
+                  results.append({'author':author,'query':query,'rc':rc,'notebooks':[{k:v for k,v in row.items() if k in ('ref','title','lastRunTime','totalVotes')} for row in rr[:20]]})
+              log('NTL_GEMMA_PUBLISHER_PUBLIC_NOTEBOOKS',results)
+              out={'actual_checkpoint_verified':True,'heads':len(heads),'matched_adapter_modules':len(hooks),'label_order_verified':False,'pooling_order_verified':False,'publisher_base_revision_verified':False,'upstream_provenance_verified':False,'gpu':False,'scientific_inference':False,'official_submission':False,'public_notebooks':results}
+              Path('gemma_core_aggregate.json').write_text(json.dumps(out,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-gemma-core-validation
+          path: gemma_core_aggregate.json
+          if-no-files-found: error
+          retention-days: 14

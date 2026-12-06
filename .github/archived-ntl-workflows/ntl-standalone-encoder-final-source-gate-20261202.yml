@@ -1,0 +1,51 @@
+name: NTL standalone encoder final source and inference eligibility gate
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-standalone-encoder-final-source-gate-20261202.yml]
+permissions: {contents: read}
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -euo pipefail
+          pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import csv,io,json,subprocess,tempfile,hashlib,re
+          from pathlib import Path
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=75)
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          ref='nuridudak/ntl-two-stage-encoders'
+          with tempfile.TemporaryDirectory() as tmp:
+              p=cmd('datasets','metadata',ref,'-p',tmp)
+              assert p.returncode==0,'encoder dataset metadata unavailable'
+              md=json.loads((Path(tmp)/'dataset-metadata.json').read_text())['info']
+              desc=md.get('description','')
+              log('NTL_FINAL_SOURCE_DESCRIPTION',{'ref':ref,'license':md.get('licenses'),'description':desc[:20000],'truncated':len(desc)>20000,'description_sha256':hashlib.sha256(desc.encode()).hexdigest()})
+          # This is original component author documentation, not champion execution.
+          kref='nuridudak/0-624-when-llm-decoders-meet-bert-encoders'
+          with tempfile.TemporaryDirectory() as tmp:
+              p=cmd('kernels','pull',kref,'-p',tmp,'-m')
+              if p.returncode==0:
+                  md=json.loads((Path(tmp)/'kernel-metadata.json').read_text())
+                  files=list(Path(tmp).glob('*.ipynb'))+list(Path(tmp).glob('*.py'))
+                  if len(files)==1:
+                      raw=files[0].read_bytes()
+                      if files[0].suffix=='.ipynb':
+                          nb=json.loads(raw);markdown='\n'.join(''.join(c.get('source',[])) for c in nb.get('cells',[]) if c.get('cell_type')=='markdown')
+                      else:markdown=''
+                      # Documentation only, do not execute scoring code or copy rules.
+                      lines=[l.strip() for l in markdown.splitlines() if re.search(r'(?i)train|stage|source|pool|external|license|permission|122.?425|dataset|provenance|fold',l)]
+                      log('NTL_FINAL_AUTHOR_NOTE',{'ref':kref,'source_sha256':hashlib.sha256(raw).hexdigest(),'dataset_refs':md.get('dataset_sources',[]),'model_refs':md.get('model_sources',[]),'kernel_refs':md.get('kernel_sources',[]),'training_documentation_lines':lines[:100]})
+                  else:log('NTL_FINAL_AUTHOR_NOTE',{'ref':kref,'read':False,'file_count':len(files)})
+              else:log('NTL_FINAL_AUTHOR_NOTE',{'ref':kref,'read':False,'exit':p.returncode})
+          # Explicitly separate model publisher grant from upstream generator terms.
+          # Never declare approval from keywords alone; no GPU until review.
+          log('NTL_FINAL_GATE',{'weights_loaded':False,'upstream_training_rights_review_required':True,'gpu_allocated':False,'official_submission':False,'BA':None})
+          PY

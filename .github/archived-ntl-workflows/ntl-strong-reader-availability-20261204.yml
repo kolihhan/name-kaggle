@@ -1,0 +1,70 @@
+name: NTL exact strong reader and owner checkpoint availability
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-strong-reader-availability-20261204.yml]
+permissions: {contents: read}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Inspect specifically the existing OLMo reader and historical owner-trained initialization
+        run: |
+          set -euo pipefail
+          umask 077
+          pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import subprocess,json,tempfile,hashlib,csv,io,re
+          from pathlib import Path
+          def cmd(*a):
+              try:return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=50)
+              except subprocess.TimeoutExpired:return None
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          refs=[
+              ('alternative_reader','lightningv08/ntl-olmo2-native24-final-inference-assets'),
+              ('owner_historical_stage1','kolihhan/name-that-llm-two-stage-lora24-v1-a1-checkpoint'),
+          ]
+          out=[]
+          for role,ref in refs:
+              with tempfile.TemporaryDirectory() as d:
+                  p=cmd('datasets','metadata',ref,'-p',d)
+                  files=list(Path(d).glob('dataset-metadata.json'))
+                  m=json.loads(files[0].read_text()) if p and p.returncode==0 and len(files)==1 else {}
+                  m=m.get('info',m)
+                  q=cmd('datasets','files',ref,'-v')
+                  rows=list(csv.DictReader(io.StringIO(q.stdout.lstrip('\ufeff')))) if q and q.returncode==0 else []
+                  names=[next((v for k,v in x.items() if k and k.lower().replace('_','') in ('name','filename','path') and v),'') for x in rows]
+                  names=[x for x in names if x]
+                  manifests=[]
+                  allowed=re.compile(r'(?i)(?:^|/)(?:README\.md|LICENSE(?:\.txt|\.md)?|(?:[a-z0-9_-]*)(?:manifest|config|meta|complete|contract|metrics|result)\.json)$')
+                  for ix,n in enumerate([x for x in names if allowed.search(x) and '..' not in x.split('/') and len(x)<200][:12]):
+                      dest=Path(d)/str(ix);dest.mkdir()
+                      b=cmd('datasets','download','-d',ref,'-f',n,'-p',str(dest),'--unzip','-q')
+                      f=list(dest.rglob(Path(n).name))
+                      if not b or b.returncode or len(f)!=1 or not f[0].is_file() or f[0].stat().st_size>150000:continue
+                      raw=f[0].read_bytes();record={'file':n,'sha256':hashlib.sha256(raw).hexdigest()}
+                      if n.lower().endswith('.json'):
+                          z=json.loads(raw)
+                          if isinstance(z,dict):
+                              keys=('base_model','base_model_name_or_path','base_revision','revision','num_labels','labels','label2id','id2label','label_names','classes','class_names','layers','pool_layers','readout_layers','max_length','r','lora_alpha','target_modules','fold','fold_id','fold_fingerprint','training_rows','train_rows','rows_seen','official_rows','external_rows','training_sources','training_data','training_datasets','dataset','data_sha256','source_sha256','train_sha256','license','balanced_accuracy','oof_ba','metrics','model_type','hidden_size','format','architecture','pooling','head_type','manifest_sha256')
+                              record['keys']=sorted(z)
+                              record['fields']={k:z[k] for k in keys if k in z and len(json.dumps(z[k]))<2000}
+                      elif role=='alternative_reader':
+                          record['text_excerpt']=raw.decode(errors='replace')[:1800]
+                      manifests.append(record)
+                  record={'role':role,'ref':ref,'metadata_rc':p.returncode if p else 124,'files_rc':q.returncode if q else 124,'license':m.get('licenses',m.get('license',m.get('licenseName'))),'description_excerpt':str(m.get('description',''))[:1800] if role=='alternative_reader' else None,'file_count':len(names),'files':names[:70],'manifests':manifests,'admitted':False}
+                  out.append(record);log('NTL_READER_ASSET',record)
+          log('NTL_READER_RESULT',{'checked':len(out),'file_lists_accessible':sum(x['files_rc']==0 for x in out),'admitted':0,'gpu':False,'training':False,'score':None})
+          Path('strong_reader_metadata.json').write_text(json.dumps(out,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-strong-reader-metadata
+          path: strong_reader_metadata.json
+          retention-days: 7
+          if-no-files-found: error

@@ -1,0 +1,90 @@
+name: NTL OLMo2 reader exact file and training contract
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-olmo2-native-reader-contract-20261204.yml]
+permissions: {contents: read}
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Resolve exact native reader manifest and owner checkpoint lineage
+        run: |
+          set -euo pipefail
+          umask 077
+          pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import csv,io,json,re,subprocess,tempfile,hashlib
+          from pathlib import Path
+          def run(*a):
+              return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=60)
+          def log(k,v):print('NTL_NATIVE_'+k+'='+json.dumps(v,sort_keys=True),flush=True)
+          ref='lightningv08/ntl-olmo2-native24-final-inference-assets'
+          # Pagination may prepend a page-token line to CSV. Never print token.
+          help=run('datasets','files','--help')
+          page_opt='--page-token' if '--page-token' in help.stdout else None
+          size_opt='--page-size' if '--page-size' in help.stdout else None
+          tok=None; files=[]; pages=[]; seen=set()
+          for _ in range(5):
+              args=['datasets','files',ref,'-v']
+              if size_opt:args += [size_opt,'100']
+              if tok and page_opt:args += [page_opt,tok]
+              p=run(*args)
+              lines=p.stdout.splitlines()
+              header=next((i for i,line in enumerate(lines) if re.search(r'(?i)(^|,)\s*"?name"?\s*(,|$)',line)),None)
+              rr=list(csv.DictReader(io.StringIO('\n'.join(lines[header:])))) if header is not None else []
+              names=[x.get('name') or x.get('fileName') or x.get('filename') or '' for x in rr]
+              files += [x for x in names if x and x not in files]
+              pages.append({'rc':p.returncode,'header_found':header is not None,'rows':len(rr),'nonempty_names':sum(bool(x) for x in names)})
+              match=re.search(r'(?im)^\s*Next Page Token\s*=\s*(\S+)',p.stdout)
+              tok=match.group(1) if match else None
+              if not tok or not page_opt or tok in seen or p.returncode:break
+              seen.add(tok)
+          log('LIST',{'pages':pages,'unique_files':len(files),'native_files':[n for n in files if 'olmo2-native24' in n.lower()][:25],'pagination_supported':bool(page_opt),'page_limit_reached':len(pages)==5})
+          docs=[]
+          allowed=re.compile(r'(?i)(?:README\.md|LICENSE(?:\.txt)?|(?:[^/]*)(?:config|meta|manifest|complete|metrics|lineage)\.json)$')
+          targets=[(ref,n) for n in files if 'olmo2-native24' in n.lower() and allowed.search(n) and '..' not in n.split('/')][:8]
+          targets.append(('kolihhan/name-that-llm-two-stage-lora24-v1-a1-checkpoint','checkpoint_lineage.json'))
+          for source,n in targets:
+              with tempfile.TemporaryDirectory() as d:
+                  p=run('datasets','download','-d',source,'-f',n,'-p',d,'--unzip','-q')
+                  q=[f for f in Path(d).rglob(Path(n).name) if f.is_file()]
+                  o={'source':source,'name':n,'rc':p.returncode}
+                  if p.returncode==0 and len(q)==1 and q[0].stat().st_size<150000:
+                      raw=q[0].read_bytes();o['sha256']=hashlib.sha256(raw).hexdigest()
+                      if n.endswith('.json'):
+                          z=json.loads(raw)
+                          if isinstance(z,dict):
+                              o['keys']=sorted(z)
+                              keys=('base_model','base_model_name_or_path','model_id','model_revision','base_revision','revision','labels','label2id','id2label','num_labels','layers','pool_layers','readout_layers','max_length','r','lora_alpha','target_modules','pooling','head_type','training_sources','training_data','training_spec','training_datasets','official_rows','external_rows','rows_seen','source_sha256','train_sha256','license','balanced_accuracy','oof_ba','status','file_manifest_sha256','source_artifact_id','source_artifact_digest','dataset_version','checkpoint_file_count')
+                              o['fields']={k:z[k] for k in keys if k in z and len(json.dumps(z[k]))<4000}
+                      elif source==ref:o['excerpt']=raw.decode(errors='replace')[:2500]
+                  docs.append(o);log('DOC',o)
+          # Original producer's public OLMo2 solution, source-only. Do not execute or use its predictions.
+          with tempfile.TemporaryDirectory() as d:
+              k='lightningv08/0-595-two-stage-lora-gaussian-olmo2'
+              p=run('kernels','pull',k,'-p',d,'-m')
+              f=list(Path(d).glob('*.ipynb'))+list(Path(d).glob('*.py'))
+              if p.returncode==0 and len(f)==1 and f[0].stat().st_size<12000000:
+                  raw=f[0].read_bytes()
+                  code='\n'.join(''.join(c.get('source',[])) for c in json.loads(raw).get('cells',[]) if c.get('cell_type')=='code') if f[0].suffix=='.ipynb' else raw.decode(errors='replace')
+                  lines=code.splitlines()
+                  # Short relevant statements identifying original component contract only.
+                  matches=[line.strip()[:240] for line in lines if re.search(r'(?i)olmo2|olmo-2|olmo_reader',line) and not re.search(r'(?i)token=|api.key|secret',line)][:35]
+                  log('PRODUCER_CODE',{'ref':k,'sha256':hashlib.sha256(raw).hexdigest(),'olmo_mentions':matches,'executed':False})
+              else:log('PRODUCER_CODE',{'ref':k,'rc':p.returncode,'read':False})
+          out={'files':len(files),'pages':pages,'docs':docs,'admitted':0,'weights_loaded':False,'gpu':False,'training':False,'submission':False}
+          Path('native_reader_contract.json').write_text(json.dumps(out,sort_keys=True))
+          log('RESULT',{'files':len(files),'docs_read':sum('sha256' in x for x in docs),'admitted':0})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-reader-contract
+          path: native_reader_contract.json
+          retention-days: 7
+          if-no-files-found: error

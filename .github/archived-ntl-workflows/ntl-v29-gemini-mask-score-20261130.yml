@@ -1,0 +1,32 @@
+name: NTL one-shot 59138476 authenticated official score read only
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-v29-gemini-mask-score-20261130.yml]
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import subprocess,json,csv,io
+          def cmd(*a):
+              p=subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=90)
+              assert p.returncode==0
+              return p.stdout
+          rows=list(csv.DictReader(io.StringIO(cmd('competitions','submissions','name-that-llm','-v').lstrip('\ufeff'))))
+          selected=[{k:r.get(k) for k in ('ref','status','publicScore','privateScore')} for r in rows if r.get('ref') in ('59138476','59044358')]
+          assert len(selected)==2
+          print('OFFICIAL_SCORE='+json.dumps({'selected':selected,'best_public':max(float(r['publicScore']) for r in rows if r.get('publicScore'))}),flush=True)
+          q=json.loads(cmd('quota','--format','json'))
+          print('GPU_BALANCE='+json.dumps([x.get('remaining') for x in q if x.get('resource')=='GPU']),flush=True)
+          PY

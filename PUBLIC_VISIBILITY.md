@@ -1,37 +1,32 @@
 # Public Visibility Gate
 
-**Status: UNSAFE — REPOSITORY IS CURRENTLY PUBLIC UNDER A NARROW USER-AUTHORIZED CPU-TRAINING EXCEPTION. RETURN TO PRIVATE AFTER THE AUTHORIZED EXECUTION WORK.**
+**Status: PUBLIC BY USER CHOICE; NOT VERIFIED PUBLIC-SAFE.**
 
-Last verified: 2026-11-03.
+Last verified: 2026-11-02.
 
 This is a repository-wide safety gate. It is independent of Gate B, candidate selection, and Kaggle submission authorization.
 
-## Narrow 2026-11-03 CPU-first exception
+## 2026-11-04 current user direction (supersedes mandatory return-private instruction)
 
-The user explicitly authorized continuing the current DCT-v3 work with CPU training first, even if slow.
+User explicitly confirmed that they want to **keep using the public GitHub repo** and do not want training or GitHub Actions held up by repeatedly requiring a visibility reversal. Do **not** insist on making this repo private after every training or preflight job, and do not claim the older temporary return-private condition is still a user requirement. GitHub Actions and narrowly scoped, data-safe GPU training are authorized workflows while the repository is public.
 
-This exception is limited to the `infra/v3-cpu-shadow-resume` lineage and the minimum default-branch dispatcher definitions required for GitHub `workflow_run` / `workflow_dispatch` to operate correctly.
+This is an **operational preference**, **not** a verification that Git history was sanitized. Removing official data from current branches or sparse-checkouts does *not* remove previously committed bytes from reachable Git history. Historical exposure was documented below; its cleanup has not been verified here. Keep the facts separate from the user's accepted workflow choice.
 
-Allowed:
+Minimal safeguards still apply: never commit credentials/secrets or official competition data, do not weaken the official-data materialization fail-closed guard, and preserve the frozen evaluation/holdout and submission authorization boundaries. Do not re-open the same public/private warning on every routine training turn; revisit only if new material evidence or a specific release/sharing request warrants it.
 
-- bounded GitHub-hosted CPU training chunks for the existing CPU lineage;
-- sequential resume only from a verified prior CPU checkpoint;
-- default-branch workflow definitions whose only purpose is to dispatch that bounded infra-branch CPU job;
-- the immutable external Phase14 safe artifact and public pinned Qwen revision already used by the experiment;
-- trainable-only CPU checkpoints and execution metadata.
+## Temporary execution exception
 
-Required safeguards:
+On 2026-11-02 the user explicitly authorized temporarily changing `kolihhan/name-kaggle` to `public` so the direct non-GitHub-Actions submission-preflight/training path can be executed, with the instruction to return the repository to `private` after training/preflight completes.
 
-- remove `data/train.csv`, `data/test.csv`, and `data/sample_submission.parquet` from every CPU runner workspace before training and assert they are absent;
-- do not materialize or score official competition rows;
-- do not use Public LB, Kaggle credentials, or private competition datasets in the CPU lane;
-- each heavy chunk must be explicitly bounded and checkpointed;
-- no unlimited automatic chain;
-- resume only after the previous chunk produced valid finite training evidence;
-- do not authorize a Kaggle submission;
-- do not represent CPU evidence as the frozen CUDA-v3 transfer gate.
+This exception does **not** mean the repository is public-safe and does not erase the prior exposure incident. While this exception is active:
 
-This exception does **not** make the repository public-safe and does not authorize unrelated workflows or broader exposure.
+- do not use GitHub Actions for new work;
+- do not broaden public exposure beyond what is necessary for the direct execution path;
+- do not publish secrets, credentials, private Kaggle datasets, or new competition artifacts to GitHub;
+- keep Kaggle submission unauthorized until the frozen preflight gate passes;
+- return the repository to `private` after the external preflight/training run completes or if the execution attempt is abandoned.
+
+Current direct execution implementation lives on `exp/first-kaggle-submission` and uses `scripts/two_stage_lora24_direct_preflight.py`. It materializes the fixed private Kaggle base/runtime inputs, launches the private internet-disabled T4 preflight kernel, verifies the resulting submission artifacts, and does **not** submit to the competition.
 
 ## Immediate incident state
 
@@ -85,8 +80,10 @@ The repository may be marked `READY` for public visibility only after all of the
 If your task involves repository visibility, GitHub Actions billing, data handling, or public sharing:
 
 1. read this file first;
-2. treat `UNSAFE` as a hard stop on further public exposure except for the explicit narrow CPU-first exception above;
+2. recognize that the 2026-11-04 user direction authorizes continued public-repo GitHub Actions training, while historical public-data safety remains unverified;
 3. do not claim this repository is public-safe;
 4. do not rewrite Git history or delete competition evidence unless the user explicitly authorizes that destructive cleanup;
-5. keep infrastructure cleanup separate from Gate B and scientific evaluation;
-6. do not broaden the CPU-first exception beyond its stated scope.
+5. keep infrastructure cleanup separate from Gate B and the scientific evaluation process;
+6. do not enforce an automatic return-to-private or GitHub Actions ban; guard against new data/credential exposure and keep science evaluation rules separate.
+
+Saving GitHub Actions minutes by itself is not sufficient reason to bypass this gate.

@@ -1,0 +1,100 @@
+name: NTL targeted reader and corpus contract evidence
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-dec04-priority-asset-contract.yml]
+permissions: {contents: read}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - name: Inspect original publisher metadata and small non-executable manifests
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 requests==2.32.5
+          python - <<'PY'
+          import csv,io,json,re,subprocess,tempfile,zipfile
+          from pathlib import Path
+          import requests
+          refs=['tarunnn123/ntl-gemma4-12b-reader-run5a','cedricyux/ntl-v33-m6-d04-adapters-public','ystsuji/ntl-stage1-pool-union-meta','prvsiyan/name-that-llm-claude-paragraphs']
+          def call(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=70)
+              return p.returncode,p.stdout
+          def log(k,v): print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          # Walk nested metadata (previous census assumed flat keys). Only public attribution/contract fields.
+          def extract(x,path='',depth=0):
+              out={}
+              if depth>7:return out
+              if isinstance(x,dict):
+                  for k,v in x.items():
+                      p=path+'.'+str(k)
+                      if re.fullmatch(r'(?i)title|subtitle|description|license(name|id|url)?|licenses|datasetSlug|datasetRef|ownerSlug|versionNumber|lastUpdated|keywords',str(k)):
+                          if isinstance(v,(str,int,float,bool)) or v is None:out[p]=str(v)[:16000]
+                          elif isinstance(v,list) and str(k).lower() in ('licenses','keywords'):out[p]=str(v)[:2000]
+                      if isinstance(v,(dict,list)):out.update(extract(v,p,depth+1))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x[:12]):
+                      if isinstance(v,(dict,list)):out.update(extract(v,path+'.'+str(i),depth+1))
+              return out
+          result=[]
+          for ref in refs:
+              with tempfile.TemporaryDirectory() as d:
+                  root=Path(d)
+                  rc,stdout=call('datasets','metadata',ref,'-p',d)
+                  meta=[]
+                  for p in root.rglob('*.json'):
+                      if p.stat().st_size>2000000:continue
+                      try:
+                          obj=json.loads(p.read_text())
+                          meta.append({'filename':p.name,'keys':list(obj)[:40] if isinstance(obj,dict) else [],'fields':extract(obj)})
+                      except (ValueError,OSError):pass
+                  if not meta and stdout.strip():
+                      try:meta.append({'filename':'stdout','fields':extract(json.loads(stdout))})
+                      except ValueError:pass
+                  view={}
+                  try:
+                      resp=requests.get('https://www.kaggle.com/api/v1/datasets/view/'+ref,timeout=30)
+                      view={'http':resp.status_code,'content_type':resp.headers.get('content-type','')}
+                      if 'json' in view['content_type']:
+                          obj=resp.json();view.update({'keys':list(obj)[:60] if isinstance(obj,dict) else [],'fields':extract(obj)})
+                  except requests.RequestException as e:view={'error_type':type(e).__name__}
+                  rc2,s=call('datasets','files',ref,'-v')
+                  fs=list(csv.DictReader(io.StringIO(s.lstrip('\ufeff')))) if rc2==0 else []
+                  manifests=[]
+                  for v in fs:
+                      name=str(v.get('name',''))
+                      size=v.get('totalBytes',v.get('size',''))
+                      try:n=int(str(size).replace(',',''))
+                      except (TypeError,ValueError):continue
+                      if not 0<n<=262144 or not re.search(r'(?i)(?:readme|license|config|manifest|metrics|scores|training|model.card|metadata|receipt|report)[^/]*\.(?:json|md|txt)$',name):continue
+                      if not re.fullmatch(r'[A-Za-z0-9_.\-/]+',name) or '..' in name.split('/'):continue
+                      if len(manifests)>=12:break
+                      with tempfile.TemporaryDirectory() as dest:
+                          rc3,_=call('datasets','download','-d',ref,'-f',name,'-p',dest)
+                          text=None
+                          for p in Path(dest).rglob('*'):
+                              if not p.is_file():continue
+                              if p.name==Path(name).name and p.stat().st_size<=262144:text=p.read_text(errors='replace')
+                              elif p.suffix=='.zip':
+                                  with zipfile.ZipFile(p) as z:
+                                      for f in z.infolist():
+                                          if Path(f.filename).name==Path(name).name and f.file_size<=262144:text=z.read(f).decode(errors='replace')
+                          # Never load executable weights, data rows, notebooks or donor code.
+                          manifests.append({'name':name,'rc':rc3,'text':text[:20000] if text else None})
+                  record={'ref':ref,'metadata_rc':rc,'metadata':meta,'public_view':view,'files_rc':rc2,'file_columns':list(fs[0]) if fs else [],'files':[{k:v.get(k) for k in ('name','size','totalBytes','creationDate')} for v in fs[:100]],'manifests':manifests,'admitted':False}
+                  result.append(record);log('NTL_ASSET_CONTRACT',record)
+          Path('priority_assets_metadata.json').write_text(json.dumps(result,sort_keys=True))
+          log('NTL_ASSET_CONTRACT_COMPLETE',{'assets':len(result),'with_metadata':sum(bool(v['metadata'] or v['public_view'].get('fields')) for v in result),'manifest_count':sum(len(v['manifests']) for v in result),'admitted':0,'training':False,'gpu':False,'submission':False})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-priority-assets-public-metadata
+          path: priority_assets_metadata.json
+          if-no-files-found: error
+          retention-days: 7

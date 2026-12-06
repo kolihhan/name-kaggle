@@ -1,0 +1,82 @@
+name: NTL Gemma reader public consumer contract retrieval
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-gemma-public-consumer-contract-20261204.yml]
+permissions: {contents: read}
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Identify actual public dataset consumers and inspect relevant source lines without execution
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 requests==2.32.5
+          python - <<'PY'
+          import csv,io,json,re,subprocess,tempfile
+          from pathlib import Path
+          import requests
+          def call(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=60)
+              return p.returncode,p.stdout,p.stderr
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          rc,help,_=call('kernels','list','--help')
+          flags=set(re.findall(r'--[a-zA-Z][a-zA-Z-]*',help))
+          log('NTL_GEMMA_KERNEL_FLAGS',sorted(flags))
+          refs=['tarunnn123/ntl-gemma4-12b-reader-run5a','cedricyux/ntl-v33-m6-d04-adapters-public']
+          queries=[]
+          for ref in refs:
+              for flag in ('--dataset','--dataset-source'):
+                  if flag in flags:queries.append((flag,ref))
+          if '--user' in flags:
+              queries.extend([('--user','tarunnn123'),('--user','cedricyux')])
+          if '--search' in flags:
+              queries.extend([('--search','gemma4 reader'),('--search','ntl run5a'),('--search','ntl m6 d04')])
+          found={}
+          for flag,v in queries:
+              rc,s,e=call('kernels','list',flag,v,'-v')
+              rr=list(csv.DictReader(io.StringIO(s.lstrip('\ufeff')))) if rc==0 else []
+              log('NTL_GEMMA_CONSUMER_QUERY',{'flag':flag,'query':v,'rc':rc,'rows':len(rr),'columns':list(rr[0]) if rr else [],'error_type':e.splitlines()[-1][:220] if rc and e else None})
+              for row in rr:
+                  k=row.get('ref',row.get('kernelRef',''))
+                  if re.fullmatch(r'[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+',k):found[k]=row.get('title','')
+          inspected=[]
+          # Pull only public source for reading, never execute, import, or reproduce it in the repository.
+          for ref,title in list(found.items())[:12]:
+              with tempfile.TemporaryDirectory() as d:
+                  rc,_,_=call('kernels','pull',ref,'-p',d,'-m')
+                  for p in Path(d).rglob('*'):
+                      if not p.is_file() or p.stat().st_size>4000000 or p.suffix not in ('.py','.ipynb'):continue
+                      if p.suffix=='.ipynb':
+                          obj=json.loads(p.read_text());src='\n'.join(''.join(c.get('source',[])) for c in obj.get('cells',[]) if c.get('cell_type')=='code')
+                      else:src=p.read_text(errors='replace')
+                      if not re.search(r'(?i)run5a|gemma4.reader|ntl-gemma4-12b-reader|head_norms|M6_D04|ntl-v33-m6-d04',src):continue
+                      signals={}
+                      for key,pat in {'label_map':r'(?i)label2id|id2label|class_names|labels\s*=|model_names\s*=','pooling':r'(?i)head_norms|pool_skip_first|readout_layers|centered_head','base':r'(?i)gemma-4-12b|base_revision|keep_layers'}.items():
+                          hits=[i+1 for i,l in enumerate(src.splitlines()) if re.search(pat,l)]
+                          signals[key]=hits[:50]
+                      # Only references and line numbers, not third-party code.
+                      inspected.append({'ref':ref,'title':title,'file':p.name,'signals':signals,'lines':len(src.splitlines())})
+          hf=[]
+          for author in ('tarunnn123','Shilbii','cedricyux'):
+              try:
+                  q=requests.get('https://huggingface.co/api/models',params={'author':author,'limit':50},timeout=15)
+                  rows=q.json() if q.ok else []
+                  hf.append({'author':author,'http':q.status_code,'models':[v.get('id') for v in rows if isinstance(v,dict)] if isinstance(rows,list) else []})
+              except requests.RequestException as e:hf.append({'author':author,'error':type(e).__name__})
+          out={'queries':len(queries),'public_notebooks':found,'candidate_consumers':inspected,'public_hf_models':hf,'label_mapping_verified':False,'gpu':False,'inference':False,'training':False,'submission':False}
+          Path('consumer_contract_aggregate.json').write_text(json.dumps(out,sort_keys=True))
+          log('NTL_GEMMA_CONSUMER_RESULT',out)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gemma-consumer-contract
+          path: consumer_contract_aggregate.json
+          if-no-files-found: error
+          retention-days: 7

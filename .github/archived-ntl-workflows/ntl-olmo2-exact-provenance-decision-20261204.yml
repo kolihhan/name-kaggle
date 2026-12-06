@@ -1,0 +1,64 @@
+name: NTL OLMo2 exact provenance decision
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-olmo2-exact-provenance-decision-20261204.yml]
+permissions: {contents: read}
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Read only specific original provenance and notice
+        run: |
+          set -euo pipefail
+          umask 077
+          pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import json,subprocess,tempfile,hashlib,re
+          from pathlib import Path
+          ref='lightningv08/ntl-olmo2-native24-final-inference-assets'
+          base='name-that-llm-artifacts/ntl-olmo2-native24-final-inference-assets/'
+          items=[base+'provenance.json',base+'NOTICE.md',base+'LICENSE_APACHE_2_0.txt','name-that-llm-artifacts/_source_metadata/ntl-olmo2-native24-final-inference-assets.json',base+'asset_manifest.json']
+          result=[]
+          for name in items:
+              with tempfile.TemporaryDirectory() as d:
+                  p=subprocess.run(['kaggle','datasets','download','-d',ref,'-f',name,'-p',d,'--unzip','-q'],capture_output=True,text=True,timeout=45)
+                  fs=[f for f in Path(d).rglob(Path(name).name) if f.is_file()]
+                  rec={'name':name,'rc':p.returncode}
+                  if not p.returncode and len(fs)==1 and fs[0].stat().st_size<=200000:
+                      raw=fs[0].read_bytes();rec['sha256']=hashlib.sha256(raw).hexdigest()
+                      if name.endswith('.json'):
+                          obj=json.loads(raw)
+                          rec['keys']=sorted(obj) if isinstance(obj,dict) else []
+                          # Public provenance manifests only; no arbitrary rows or token/credential fields.
+                          def clean(v,depth=0):
+                              if depth>4:return None
+                              if isinstance(v,dict):
+                                  return {k:clean(w,depth+1) for k,w in list(v.items())[:70] if not re.search(r'(?i)password|secret|credential|api.key|access.token|refresh.token|private.key|passage|query_text|train_text|canonical_id|predictions',k)}
+                              if isinstance(v,list):return [clean(w,depth+1) for w in v[:30]]
+                              if isinstance(v,str):
+                                  return v[:900] if not re.search(r'(?i)bearer\s+|hf_[a-z0-9]{20,}|AIza[a-z0-9_-]{30,}',v) else '[redacted]'
+                              return v
+                          if name.endswith('asset_manifest.json'):
+                              rec['public_fields']=clean({k:v for k,v in obj.items() if k!='files'})
+                          else:rec['public_fields']=clean(obj)
+                      elif name.endswith('NOTICE.md'):
+                          rec['notice_excerpt']=raw.decode(errors='replace')[:5000]
+                      else:rec['apache_license_text']=b'Apache License' in raw and b'Version 2.0' in raw
+                  result.append(rec)
+                  print('NTL_OLMO_PROVENANCE='+json.dumps(rec,sort_keys=True),flush=True)
+          summary={'documents_requested':len(items),'documents_read':sum('sha256' in x for x in result),'admitted':False,'scope':'publisher documentation only; no inference or model bytes; no training or submission'}
+          Path('olmo_provenance.json').write_text(json.dumps({'summary':summary,'documents':result},sort_keys=True))
+          print('NTL_OLMO_DECISION='+json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: olmo-exact-provenance
+          path: olmo_provenance.json
+          if-no-files-found: error
+          retention-days: 7

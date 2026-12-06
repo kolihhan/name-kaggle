@@ -1,0 +1,119 @@
+name: NTL actual 14B all-layer QLoRA owner T4
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-14b-qlora-colab-20261201.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-14b-qlora-20261201-one
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      COLAB_SESSION: ntl-14b-qlora-${{ github.run_id }}
+      GOOGLE_APPLICATION_CREDENTIALS: /tmp/ntl-identity-adc-${{ github.run_id }}.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            scripts/ntl_14b_qlora_20261201.py
+            scripts/ntl_14b_token_identity_20261201.py
+            scripts/ntl_identity_ce_20261201.py
+            scripts/train_modernbert_cv.py
+            scripts/ntl_pccl_17b_real_qlora_colab_20261120.py
+            artifacts/research/ntl-14b-qlora-20261201/CONTRACT.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Verify authorization, credentials and data split before T4 allocation
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          set -euo pipefail
+          test ! -e data/train.csv
+          test ! -e data/test.csv
+          python -m pip install -q google-auth==2.43.0 requests==2.32.5 kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2 huggingface-hub==0.36.0
+          python -m venv /tmp/ntl-identity-cli
+          /tmp/ntl-identity-cli/bin/python -m pip install -q google-colab-cli==0.7.5
+          /tmp/ntl-identity-cli/bin/colab version
+          echo /tmp/ntl-identity-cli/bin >> "$GITHUB_PATH"
+          python - <<'PY'
+          import os,json,google.auth
+          from pathlib import Path
+          from google.auth.transport.requests import Request
+          d=json.loads(os.environ['COLAB_ADC_JSON'])
+          assert d.get('type')=='authorized_user' and all(d.get(k) for k in ('client_id','client_secret','refresh_token'))
+          p=Path(os.environ['GOOGLE_APPLICATION_CREDENTIALS']);p.write_text(json.dumps(d));p.chmod(0o600)
+          cred,_=google.auth.default(scopes=['openid','https://www.googleapis.com/auth/cloud-platform','https://www.googleapis.com/auth/colaboratory'])
+          cred.refresh(Request());assert cred.valid
+          print('IDENTITY_OWNER_ADC_OK_NO_GPU',flush=True)
+          PY
+          mkdir -p /tmp/ntl-identity-private
+          kaggle competitions download name-that-llm -f train.csv -p /tmp/ntl-identity-private -q
+          python - <<'PY'
+          from pathlib import Path
+          import zipfile
+          r=Path('/tmp/ntl-identity-private')
+          if not (r/'train.csv').exists():
+              z=list(r.glob('*.zip'));assert len(z)==1
+              with zipfile.ZipFile(z[0]) as a:
+                  names=[n for n in a.namelist() if Path(n).name=='train.csv'];assert len(names)==1
+                  (r/'train.csv').write_bytes(a.read(names[0]))
+          PY
+          python -m py_compile scripts/ntl_14b_qlora_20261201.py
+          python scripts/ntl_14b_qlora_20261201.py /tmp/ntl-identity-private/train.csv --preflight
+      - name: Allocate one owner T4 and execute actual all-layer 14B QLoRA
+        run: |
+          set -euo pipefail
+          colab --auth adc new -s "$COLAB_SESSION" --gpu T4
+          echo 'IDENTITY_T4_ALLOCATED'
+          colab --auth adc upload -s "$COLAB_SESSION" /tmp/ntl-identity-private/train.csv /content/train.csv
+          for f in ntl_14b_qlora_20261201.py ntl_14b_token_identity_20261201.py ntl_identity_ce_20261201.py train_modernbert_cv.py ntl_pccl_17b_real_qlora_colab_20261120.py; do
+            colab --auth adc upload -s "$COLAB_SESSION" "scripts/$f" "/content/$f"
+          done
+          cat > /tmp/ntl-identity-private/remote.py <<'PY'
+          import os,sys,subprocess,json
+          from pathlib import Path
+          os.chdir('/content')
+          os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN='1',HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',OMP_NUM_THREADS='2')
+          subprocess.run([sys.executable,'-m','pip','install','-q','transformers==4.57.1','huggingface-hub==0.36.0','accelerate==1.11.0','peft==0.17.1','bitsandbytes==0.48.2','safetensors==0.6.2','numpy==2.2.6','pandas==2.3.3','scikit-learn==1.7.2'],check=True,timeout=450)
+          # No raw rows, predictions, or model weights returned.
+          p=subprocess.run([sys.executable,'/content/ntl_14b_qlora_20261201.py','/content/train.csv'],capture_output=True,text=True,timeout=3600)
+          for line in p.stdout.splitlines():
+              if line.startswith('IDENTITY_'):print(line,flush=True)
+          if p.returncode:
+              print('IDENTITY_TRAIN_FAILED='+json.dumps({'exit':p.returncode,'error_types':[s.split(':')[0].strip() for s in p.stderr.splitlines() if s.strip().startswith(('AssertionError','RuntimeError','ValueError','ImportError','ModuleNotFoundError','torch.OutOfMemoryError','TimeoutError'))][-8:]}),flush=True)
+              raise SystemExit(p.returncode)
+          assert Path('/content/identity-14b-qlora-aggregate.json').is_file()
+          PY
+          colab --auth adc exec -s "$COLAB_SESSION" --timeout 4200 -f /tmp/ntl-identity-private/remote.py
+          colab --auth adc download -s "$COLAB_SESSION" /content/identity-14b-qlora-aggregate.json ./identity-14b-qlora-aggregate.json
+          python - <<'PY'
+          import json
+          r=json.load(open('identity-14b-qlora-aggregate.json'))
+          assert r['scope']=='official_train_fold0_14b_qlora_spent_DEV'
+          assert r['training']['updates']==270 and r['training']['exposures']==2159 and r['training']['epochs']==1
+          assert r['backbone_frozen'] is False and r['training']['actual_adapter_update'] and len(r['training']['coverage'])==7 and all(x==40 for x in r['training']['coverage'].values())
+          assert r['official_submission'] is False and r['promotion'] is False
+          print('IDENTITY_AUTHENTIC_AGGREGATE='+json.dumps(r,sort_keys=True),flush=True)
+          PY
+      - name: Always release T4 and erase ephemeral data and credentials
+        if: always()
+        run: |
+          if command -v colab >/dev/null 2>&1 && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
+            if colab --auth adc stop -s "$COLAB_SESSION"; then echo 'IDENTITY_T4_STOP_CONFIRMED'; else echo 'IDENTITY_T4_STOP_NOT_CONFIRMED'; fi
+          fi
+          rm -rf /tmp/ntl-identity-private /tmp/ntl-identity-cli
+          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ntl-14b-qlora-aggregate-${{ github.run_id }}
+          path: identity-14b-qlora-aggregate.json
+          if-no-files-found: warn
+          retention-days: 14

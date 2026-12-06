@@ -1,0 +1,160 @@
+name: NTL Fable252 first-DATA NameError CPU regression and exact donor contract
+on:
+  push:
+    branches: [research/ntl-fable252-nameerror-recovery-20261125]
+    paths:
+      - .github/workflows/ntl-fable252-v2-nameerror-regression-cpu-20261125.yml
+      - scripts/build_ntl_fable_preservation252_private_20261124.py
+permissions: {contents: read}
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/build_ntl_fable_preservation252_private_20261124.py
+            scripts/ntl_fable_preservation252_runtime_20261124.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - name: Execute the exact first-DATA assignment regression without Kaggle GPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e data/train.csv
+          python -m py_compile scripts/build_ntl_fable_preservation252_private_20261124.py scripts/ntl_fable_preservation252_runtime_20261124.py
+          python scripts/build_ntl_fable_preservation252_private_20261124.py --smoke
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('scripts/build_ntl_fable_preservation252_private_20261124.py').read_text()
+          assert 'patch_data_assignment(originalcode)' in s
+          assert 'DEST="kolihhan/ntl-fable-preservation-252-v2-20261125"' in s
+          assert 'DATA_PATTERN.subn(replace,source)' in s
+          assert 'DATA = str(ntl_fable_probe.prepare(DATA))' in s
+          print('FABLE252_V2_FIRST_USE_DATA_RUNTIME_TEST=PASS',flush=True)
+          PY
+      - name: Rebuild SHA-exact 0.718 source from public Evgen original CPU only and verify code order
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${KAGGLE_API_TOKEN:-}"
+          python -m pip install -q --disable-pip-version-check 'kaggle==2.2.5' 'six==1.17.0'
+          mkdir -p /tmp/fable252-v2-source
+          python -m pip install -q --disable-pip-version-check httpx==0.28.1
+          kaggle kernels pull evgendvorkin/name-that-llm-deep-forensic-eda-with-analogie -p /tmp/fable252-v2-source -m >/dev/null
+          python - <<'PY'
+          from pathlib import Path
+          import os,hashlib,json,httpx
+          root=Path('/tmp/fable252-v2-source')
+          md=json.loads((root/'kernel-metadata.json').read_text())
+          assert md['id']=='evgendvorkin/name-that-llm-deep-forensic-eda-with-analogie'
+          base='https://www.kaggle.com/api/i/'
+          with httpx.Client(follow_redirects=True,timeout=60,
+                  headers={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN']}) as s:
+              s.get('https://www.kaggle.com')
+              xsrf=s.cookies.get('XSRF-TOKEN')
+              if not xsrf:raise RuntimeError('historical source XSRF unavailable')
+              hdr={'Authorization':'Bearer '+os.environ['KAGGLE_API_TOKEN'],
+                   'Content-Type':'application/json','X-XSRF-TOKEN':xsrf}
+              def post(method,body):
+                  r=s.post(base+method,json=body,headers=hdr,timeout=60)
+                  r.raise_for_status()
+                  return r
+              vm=post('kernels.LegacyKernelsService/GetKernelViewModel',
+                  {'authorUserName':'evgendvorkin',
+                   'kernelSlug':'name-that-llm-deep-forensic-eda-with-analogie','tab':'output'}).json()
+              versions=post('kernels.KernelsService/ListKernelVersions',
+                  {'kernelId':int(vm['kernel']['id']),'sortOption':'VERSION_ID','pageSize':200}).json()
+              matches=[int(row['run']['id']) for row in versions['items']
+                       if (row.get('version') or {}).get('versionNumber')==36 and
+                          (row.get('run') or {}).get('id')]
+              if len(matches)!=1:raise RuntimeError('author version 36 no longer uniquely resolvable')
+              source=post('kernels.KernelsService/GetKernelSessionSource',
+                  {'kernelSessionId':matches[0],'includeOutputIfAvailable':False}).text
+          digest=hashlib.sha256(source.encode()).hexdigest()
+          assert digest=='5988d64922650bf94490810effb7278907b301c07f581efbc6d4865d84e63d52'
+          nb=json.loads(source)
+          assert len(nb['cells'])==58 and sum(x.get('cell_type')=='code' for x in nb['cells'])==35
+          (root/md['code_file']).write_text(source)
+          print('FABLE252_V2_HISTORICAL_V36_SOURCE_SHA_AND_STRUCTURE=PASS',flush=True)
+          print('FABLE252_V2_SOURCE_INPUT_MOUNTS='+json.dumps({
+              'models':len(md.get('model_sources',[])),
+              'datasets':len(md.get('dataset_sources',[])),
+              'kernels':len(md.get('kernel_sources',[])),
+              'competition':md.get('competition_sources')},sort_keys=True),flush=True)
+          PY
+          python scripts/build_ntl_fable_preservation252_private_20261124.py \
+            --source /tmp/fable252-v2-source --out /tmp/fable252-v2-private
+          python - <<'PY'
+          import json,re
+          from pathlib import Path
+          d=Path('/tmp/fable252-v2-private')
+          md=json.loads((d/'kernel-metadata.json').read_text())
+          nb=json.loads((d/md['code_file']).read_text())
+          cells=[''.join(x.get('source',[])) for x in nb['cells'] if x.get('cell_type')=='code']
+          data=[x for x in cells if 'ntl_fable_probe.prepare(DATA)' in x]
+          assert len(data)==1
+          src=data[0]
+          start=src.index('DATA = next(')
+          call=src.index('DATA = str(ntl_fable_probe.prepare(DATA))')
+          fast=src.index('FAST_COMMIT =')
+          assert 0<=start<call<fast
+          compile(src,'<actual-0.718-original-DATA-cell>', 'exec')
+          assert md['is_private'] and md['enable_gpu']
+          assert len(nb['cells'])==61
+          assert md['id']=='kolihhan/ntl-fable-preservation-252-v2-20261125'
+          assert 'nischaydnk/ntl-topic-synthetic-18llms' in md['dataset_sources']
+          assert len(md['model_sources'])==9 and len(md['kernel_sources'])==10
+          print('FABLE252_V2_SHA_EXACT_PUBLIC_DONOR_VERIFIED=PASS',flush=True)
+          assert not any('Data = prepare(DATA)' in x for x in cells)
+          print('FABLE252_V2_ACTUAL_DONOR_NOTEBOOK_DATA_ORDER=PASS',flush=True)
+          print('FABLE252_V2_REAL_61CELL_CPU_PREFLIGHT=PASS',flush=True)
+          PY
+      - name: One-shot launch of CPU-proven historical Fable252 v2 private GPU, never submit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import subprocess,re,json
+          from pathlib import Path
+          ref="kolihhan/ntl-fable-preservation-252-v2-20261125"
+          md=json.loads(Path('/tmp/fable252-v2-private/kernel-metadata.json').read_text())
+          if md.get("id")!=ref or not md.get("is_private") or not md.get("enable_gpu"):
+              raise RuntimeError("preflight private v2 metadata failed")
+          cmd=lambda args:subprocess.run(["kaggle",*args],capture_output=True,text=True,timeout=180)
+          quota=cmd(["quota","--format","json"])
+          if quota.returncode:raise RuntimeError("cannot inspect available Kaggle GPU quota")
+          q=json.loads(quota.stdout)
+          hours=[float(str(x["remaining"]).rstrip("h")) for x in q if x.get("resource")=="GPU"]
+          if len(hours)!=1:raise RuntimeError("unrecognized GPU quota format")
+          print("FABLE252_V2_GPU_QUOTA_REMAINING_H="+str(hours[0]),flush=True)
+          if hours[0]<9.5:raise RuntimeError("insufficient quota for original 8.8h scored pipeline")
+          listing=cmd(["kernels","list","--mine","--search","ntl-fable-preservation-252-v2-20261125","-v"])
+          if listing.returncode:raise RuntimeError("kernel idempotency lookup failed")
+          if ref not in listing.stdout:
+              p=subprocess.run(["kaggle","kernels","push","-p",
+                 "/tmp/fable252-v2-private","--accelerator","NvidiaTeslaT4",
+                 "--timeout","32400"],capture_output=True,text=True,timeout=420)
+              if p.returncode:
+                  why="quota" if "quota" in (p.stderr+p.stdout).lower() else (
+                      "metadata" if "400 Client Error" in (p.stderr+p.stdout) else "other")
+                  print("FABLE252_V2_PUSH_FAIL_CATEGORY="+why,flush=True)
+                  raise RuntimeError("private GPU v2 push rejected")
+              print("FABLE252_V2_ONE_PRIVATE_GPU_KERNEL_ACCEPTED=TRUE",flush=True)
+          else:
+              print("FABLE252_V2_ALREADY_EXISTS_NO_DUPLICATE=TRUE",flush=True)
+          status=cmd(["kernels","status",ref])
+          if status.returncode:raise RuntimeError("pushed private v2 inaccessible")
+          a=re.findall(r"KernelWorkerStatus[.][A-Z_]+",status.stdout+status.stderr)
+          print("FABLE252_V2_GPU_WORKER="+(a[-1] if a else "UNKNOWN"),flush=True)
+          print("FABLE252_V2_NO_MODEL_TRAINING=TRUE",flush=True)
+          print("FABLE252_V2_OFFICIAL_SUBMISSION=FALSE",flush=True)
+          PY
+      - name: Remove source and private program files
+        if: always()
+        run: rm -rf /tmp/fable252-v2-source /tmp/fable252-v2-private

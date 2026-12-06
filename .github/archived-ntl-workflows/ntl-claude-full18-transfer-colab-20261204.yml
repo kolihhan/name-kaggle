@@ -1,0 +1,144 @@
+name: NTL full18 Claude backbone transfer matched permanent folds
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-claude-full18-transfer-colab-20261204.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-claude-full18-transfer-20261204
+  cancel-in-progress: false
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+      COLAB_SESSION: ntl-claude-full18-${{ github.run_id }}
+      GOOGLE_APPLICATION_CREDENTIALS: /tmp/ntl-claude-adc-${{ github.run_id }}.json
+      ROOT: /tmp/ntl-claude-private
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ntl_claude_full18_transfer_20261204.py
+            scripts/train_modernbert_cv.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Check pinned data and anonymous public source access before GPU
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          umask 077
+          mkdir -p "$ROOT"
+          python -m pip install -q kaggle==2.2.5 six==1.17.0 pandas==2.3.3 numpy==2.2.6 scikit-learn==1.7.2 requests==2.32.5
+          kaggle competitions download name-that-llm -f train.csv -p "$ROOT" -q
+          python - <<'PY'
+          import os,requests,zipfile,shutil
+          from pathlib import Path
+          root=Path(os.environ['ROOT'])
+          if not (root/'train.csv').exists():
+              z=list(root.glob('*.zip'));assert len(z)==1
+              with zipfile.ZipFile(z[0]) as q:
+                  n=[x for x in q.namelist() if Path(x).name=='train.csv'];assert len(n)==1
+                  (root/'train.csv').write_bytes(q.read(n[0]))
+          url='https://www.kaggle.com/api/v1/datasets/download/prvsiyan/name-that-llm-claude-paragraphs'
+          with requests.get(url,stream=True,timeout=60) as r:
+              r.raise_for_status()
+              with (root/'public.zip').open('wb') as f:
+                  size=0
+                  for b in r.iter_content(1048576):
+                      size+=len(b);assert size<30000000
+                      f.write(b)
+          with zipfile.ZipFile(root/'public.zip') as q:
+              for name in ('claude_paragraphs.csv','prompts.csv'):
+                  n=[x for x in q.namelist() if Path(x).name==name];assert len(n)==1
+                  assert q.getinfo(n[0]).file_size<25000000
+                  with q.open(n[0]) as src,(root/name).open('wb') as dst:shutil.copyfileobj(src,dst)
+          print('NTL_NEURAL_PUBLIC_SOURCE_ROUTE_OK',flush=True)
+          PY
+          python scripts/ntl_claude_full18_transfer_20261204.py "$ROOT" --preflight
+      - name: One authorized Colab T4, complete two-stage five-fold neural training
+        env:
+          COLAB_ADC_JSON: ${{ secrets.COLAB_ADC_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python -m venv /tmp/ntl-claude-cli
+          /tmp/ntl-claude-cli/bin/python -m pip install -q google-colab-cli==0.7.5
+          /tmp/ntl-claude-cli/bin/python - <<'PY'
+          import os,json,google.auth
+          from pathlib import Path
+          from google.auth.transport.requests import Request
+          d=json.loads(os.environ['COLAB_ADC_JSON'])
+          assert d.get('type')=='authorized_user' and all(d.get(k) for k in ('client_id','client_secret','refresh_token'))
+          p=Path(os.environ['GOOGLE_APPLICATION_CREDENTIALS']);p.write_text(json.dumps(d));p.chmod(0o600)
+          c,_=google.auth.default(scopes=['openid','https://www.googleapis.com/auth/cloud-platform','https://www.googleapis.com/auth/colaboratory'])
+          c.refresh(Request());assert c.valid
+          print('NTL_NEURAL_ADC_OK',flush=True)
+          PY
+          CLI=/tmp/ntl-claude-cli/bin/colab
+          timeout 240 "$CLI" --auth adc new -s "$COLAB_SESSION" --gpu T4
+          echo 'NTL_NEURAL_T4_ALLOCATED'
+          timeout 120 "$CLI" --auth adc upload -s "$COLAB_SESSION" "$ROOT/train.csv" /content/train.csv >/dev/null
+          timeout 90 "$CLI" --auth adc upload -s "$COLAB_SESSION" scripts/ntl_claude_full18_transfer_20261204.py /content/ntl_claude_full18_transfer_20261204.py
+          timeout 90 "$CLI" --auth adc upload -s "$COLAB_SESSION" scripts/train_modernbert_cv.py /content/train_modernbert_cv.py
+          cat > "$ROOT/remote.py" <<'PY'
+          import os,sys,subprocess,zipfile,shutil,urllib.request,json
+          from pathlib import Path
+          os.chdir('/content')
+          os.environ.update(HF_HUB_DISABLE_IMPLICIT_TOKEN='1',HF_HUB_DISABLE_TELEMETRY='1',HF_HUB_DISABLE_XET='1',TOKENIZERS_PARALLELISM='false',OMP_NUM_THREADS='2')
+          import torch
+          assert torch.cuda.is_available() and 'T4' in torch.cuda.get_device_name(0)
+          url='https://www.kaggle.com/api/v1/datasets/download/prvsiyan/name-that-llm-claude-paragraphs'
+          with urllib.request.urlopen(url,timeout=60) as src,open('public.zip','wb') as dst:
+              size=0
+              while b:=src.read(1048576):
+                  size+=len(b);assert size<30000000
+                  dst.write(b)
+          with zipfile.ZipFile('public.zip') as q:
+              for name in ('claude_paragraphs.csv','prompts.csv'):
+                  n=[x for x in q.namelist() if Path(x).name==name];assert len(n)==1
+                  assert q.getinfo(n[0]).file_size<25000000
+                  with q.open(n[0]) as src,open(name,'wb') as dst:shutil.copyfileobj(src,dst)
+          Path('public.zip').unlink()
+          subprocess.run([sys.executable,'-m','pip','install','-q','transformers==4.57.1','huggingface-hub==0.36.0','safetensors==0.6.2','numpy==2.2.6','pandas==2.3.3','scikit-learn==1.7.2'],check=True,timeout=450)
+          with open('/content/err_private.log','w') as err:
+              p=subprocess.Popen([sys.executable,'-u','/content/ntl_claude_full18_transfer_20261204.py','/content'],stdout=subprocess.PIPE,stderr=err,text=True)
+              for line in p.stdout:
+                  if line.startswith('NTL_NEURAL_'):print(line.rstrip(),flush=True)
+              rc=p.wait()
+          if rc:
+              errors=[l.split(':')[0].strip() for l in Path('/content/err_private.log').read_text().splitlines() if l.strip().startswith(('AssertionError','RuntimeError','ValueError','OSError','ImportError','ModuleNotFoundError','TypeError','torch.OutOfMemoryError'))]
+              print('NTL_NEURAL_FAILURE='+json.dumps({'exit':rc,'errors':errors[-8:]}),flush=True)
+              raise SystemExit(rc)
+          assert Path('full18_aggregate.json').is_file()
+          PY
+          timeout 8050 "$CLI" --auth adc exec -s "$COLAB_SESSION" --timeout 7950 -f "$ROOT/remote.py"
+          timeout 90 "$CLI" --auth adc download -s "$COLAB_SESSION" /content/full18_aggregate.json full18_aggregate.json >/dev/null
+          python - <<'PY'
+          import json
+          r=json.load(open('full18_aggregate.json'))
+          assert r['status']=='COMPLETE' and r['stage1']['exposures']==28120 and len(r['stage2'])==10
+          assert sum(v['exposures'] for v in r['stage2'])==64776
+          assert r['official_rows']==2699 and r['external_rows']==14060 and len(r['labels'])==18
+          assert r['fold_fingerprint']=='bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'
+          assert not r['official_submission'] and not r['promotion']
+          print('NTL_NEURAL_AUTHENTIC_AGGREGATE='+json.dumps(r,sort_keys=True),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ntl-claude-full18-aggregate
+          path: full18_aggregate.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Release T4 and remove ephemeral files
+        if: always()
+        run: |
+          if test -x /tmp/ntl-claude-cli/bin/colab && test -f "$GOOGLE_APPLICATION_CREDENTIALS"; then
+            if timeout 90 /tmp/ntl-claude-cli/bin/colab --auth adc stop -s "$COLAB_SESSION"; then echo 'NTL_NEURAL_T4_STOP_CONFIRMED'; else echo 'NTL_NEURAL_T4_STOP_NOT_CONFIRMED'; fi
+          fi
+          rm -rf "$ROOT" /tmp/ntl-claude-cli
+          rm -f "$GOOGLE_APPLICATION_CREDENTIALS"

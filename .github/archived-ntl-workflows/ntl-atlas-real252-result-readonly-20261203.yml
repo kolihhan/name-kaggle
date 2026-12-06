@@ -1,0 +1,49 @@
+name: NTL ATLAS real252 exact result read-only
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-atlas-real252-result-readonly-20261203.yml]
+permissions: {contents: read}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import subprocess,re,json,tempfile
+          from pathlib import Path
+          ref='kolihhan/ntl-atlas-real252-47034918882'
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=60)
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          p=cmd('kernels','status',ref)
+          log('NTL_ATLAS_STATUS',{'ref':ref,'exit':p.returncode,'status':re.findall(r'KernelWorkerStatus[.][A-Z_]+',p.stdout+p.stderr)})
+          q=cmd('quota','--format','json')
+          if q.returncode==0:log('NTL_QUOTA',{'remaining_gpu_hours':[x['remaining'] for x in json.loads(q.stdout) if x.get('resource')=='GPU']})
+          with tempfile.TemporaryDirectory() as tmp:
+              p=cmd('kernels','output',ref,'-p',tmp,'--file-pattern',r'(^|/)atlas_aggregate[.]json$','-o')
+              fs=list(Path(tmp).rglob('atlas_aggregate.json'))
+              log('NTL_ATLAS_FETCH',{'exit':p.returncode,'files':len(fs)})
+              for f in fs:
+                  d=json.loads(f.read_text())
+                  assert d['rows']==252 and d['labels']==18 and d['groups']==14 and abs(d['BA']-d['correct']/252)<1e-9
+                  assert all(d[k] is False for k in ('fit','official_submission','promotion','encoder_inference'))
+                  assert len(d['per_class_recall'])==18 and abs(sum(d['per_class_recall'].values())/18-d['BA'])<1e-9
+                  log('NTL_ATLAS_VERIFIED_AGGREGATE',d)
+          p=cmd('kernels','logs',ref)
+          s=p.stdout+p.stderr
+          allowed={'NTL_ATLAS_STAGE','NTL_ATLAS_RUNNER_STAGE','NTL_ATLAS_FAILURE','NTL_ATLAS_EXEC_FAILURE','NTL_ATLAS_GPU','NTL_ATLAS_VERIFIED_RESULT','NTL_THREE_ATLAS_PARITY','NTL_THREE_ATLAS_PROGRESS'}
+          markers=[]
+          for line in s.splitlines():
+              m=re.search(r'(NTL_[A-Z_]+)=(.+)',line)
+              if m and m.group(1) in allowed:
+                  try:markers.append((m.group(1),json.loads(m.group(2))))
+                  except ValueError:pass
+          log('NTL_ATLAS_LOG',{'exit':p.returncode,'markers':markers[-20:],'error_types':sorted(set(re.findall(r'\b(?:AssertionError|RuntimeError|TimeoutExpired|OutOfMemoryError|ImportError|ModuleNotFoundError|CalledProcessError|ValueError)\b',s)))})
+          PY

@@ -1,23 +1,19 @@
 # NTL branch register / dot handoff
 
-**Snapshot: 2026-12-06 MYT.** Repository: `kolihhan/name-kaggle`. This is the navigation entry point, not a new experiment or permission to launch one. Branch tips below are the snapshot *before this documentation change*. Recheck live HEADs before each follow-up.
+**2026-12-06 MYT — consolidated on main.** The research branch `research/ntl-reset-bank-provenance-20261128` (snapshot `f4dacedb203e78a21104e82a4fec864d38f27ec4`) is merged into `main`; both histories and all branch refs remain intact. Main is now the canonical entry point for monitoring and future research. Original research branches remain historical evidence, not competing daily follow-up targets.
 
-## 1. Start here — one active research branch
+## 1. Start here — main is the source of truth
 
-| Role | Ref | How to use |
-|---|---|---|
-| Navigation | `main` | Read this file first. Main's old README/results and policy sections are historical; do not use them as latest state. |
-| Current research | [`research/ntl-reset-bank-provenance-20261128`](https://github.com/kolihhan/name-kaggle/tree/research/ntl-reset-bank-provenance-20261128) | Follow this branch, not the old observer pointer. Latest inspected HEAD [`f4daced`](https://github.com/kolihhan/name-kaggle/commit/f4dacedb203e78a21104e82a4fec864d38f27ec4), 2026-12-06 01:08 MYT. Verify HEAD again each run. |
-| Historical research | [`research/attribution-bottleneck-review-20261106`](https://github.com/kolihhan/name-kaggle/tree/research/attribution-bottleneck-review-20261106) | Earlier attribution/score/evidence history; not current executor branch. |
-| Official submission history | [`research/ntl-rcma-20261127`](https://github.com/kolihhan/name-kaggle/tree/research/ntl-rcma-20261127) | Historical public-reference reproduction / provenance; not permission to rerun. |
-
-**Read in this order on the active branch:** [RULES.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/RULES.md) → [NOW.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/NOW.md) (latest dated results) → [AGENTS.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/AGENTS.md), [EVALUATION_POLICY.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/EVALUATION_POLICY.md), [RESEARCH_DOCTRINE.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/RESEARCH_DOCTRINE.md) and [PUBLIC_VISIBILITY.md](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/PUBLIC_VISIBILITY.md) → relevant code/contract/actual run. Read [Kaggle Research Lessons V2](https://github.com/kolihhan/kolihhan/blob/main/KAGGLE_RESEARCH_LESSONS.md) for research discipline. The old `OBSERVER.md`, `SOL_HANDOFF.md`, `RESULTS.md` and earlier dated sections may contain obsolete branch, score, or permission references; latest dated owner-approved rules and authenticated evidence govern. Do not modify frozen historical contracts.
+- Latest evidence: [NOW.md](NOW.md), current rules: [RULES.md](RULES.md), agent instructions: [AGENTS.md](AGENTS.md).
+- Read [EVALUATION_POLICY.md](EVALUATION_POLICY.md), [RESEARCH_DOCTRINE.md](RESEARCH_DOCTRINE.md), [PUBLIC_VISIBILITY.md](PUBLIC_VISIBILITY.md) and [Kaggle Research Lessons V2](https://github.com/kolihhan/kolihhan/blob/main/KAGGLE_RESEARCH_LESSONS.md) before selecting any new experiment.
+- The old research branch is retained verbatim as the pre-merge source and for historical run links. The 626 original workflow definitions are preserved under `.github/archived-ntl-workflows/` on main; original executable workflow paths remain accessible on the old research ref. Only the 9 preexisting main workflow definitions remain registered at `.github/workflows/` unchanged. Activate a specific future workflow only with the relevant authorization and review; do not bulk restore historical training/submission jobs.
+- `OBSERVER.md`, `SOL_HANDOFF.md` and older dated sections contain historical scores/rules. Latest dated owner-approved rules and authenticated evidence govern. This merge is not a model-quality improvement, experiment launch, submission authorization, or public-data certification.
 
 ## 2. Current checkpoint and evidence
 
 - **0.730 Public BA** attributed exact Pablodiegoo v29 reproduction, submission **#59044358**, historically authenticated [ledger #46163588414 attempt 2](https://github.com/kolihhan/name-kaggle/actions/runs/46163588414/attempts/2), reconfirmed in [#46413099219](https://github.com/kolihhan/name-kaggle/actions/runs/46413099219). **0.711** own best as recorded in active NOW.md; **0.760+** objective. Private unknown. This documentation pass inspected the historical result records and Actions statuses, not a new authenticated live Kaggle ledger; live score/quota UNKNOWN.
-- **Current architecture:** independent full-18 joint decoder, grouping independent evidence families and family-conditional specialists without borrowing champion predictions, preserving family probabilities. [Decoder](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/scripts/ntl_joint_decoder_20261206.py), [expert interface](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/scripts/ntl_standalone_experts.py), [unit tests](https://github.com/kolihhan/name-kaggle/blob/research/ntl-reset-bank-provenance-20261128/tests/test_ntl_joint_decoder_20261206.py). [Engineering CI #47546085843](https://github.com/kolihhan/name-kaggle/actions/runs/47546085843) completed SUCCESS; synthetic save/reload, alignment, group-isolation and family-mass checks, **no real-data fit, no BA, no promotion**. Code's admission flag is caller-supplied; provenance must be established separately. Remaining next decision: determine whether a complete legally admissible strong full18 component stack and disjoint calibration/evaluation evidence are available; assess full-system competitive plausibility and cost before fitting/testing. Do not launch merely because decoder tests pass.
-- Latest meaningful negative results (reported in active NOW.md; exact frozen interventions retired, not entire research families):
+- **Current architecture:** independent full-18 joint decoder, grouping independent evidence families and family-conditional specialists without borrowing champion predictions, preserving family probabilities. [Decoder](https://github.com/kolihhan/name-kaggle/blob/main/scripts/ntl_joint_decoder_20261206.py), [expert interface](https://github.com/kolihhan/name-kaggle/blob/main/scripts/ntl_standalone_experts.py), [unit tests](https://github.com/kolihhan/name-kaggle/blob/main/tests/test_ntl_joint_decoder_20261206.py). [Engineering CI #47546085843](https://github.com/kolihhan/name-kaggle/actions/runs/47546085843) completed SUCCESS; synthetic save/reload, alignment, group-isolation and family-mass checks, **no real-data fit, no BA, no promotion**. Code's admission flag is caller-supplied; provenance must be established separately. Remaining next decision: determine whether a complete legally admissible strong full18 component stack and disjoint calibration/evaluation evidence are available; assess full-system competitive plausibility and cost before fitting/testing. Do not launch merely because decoder tests pass.
+- Latest meaningful negative results (reported in the merged NOW.md; exact frozen interventions retired, not entire research families):
   - HALvest patch verifier [#47490255591](https://github.com/kolihhan/name-kaggle/actions/runs/47490255591): same-weight global .08333 vs patch .07937 on spent 252; failed gate.
   - RAID matched cross-generator [#47469950081 attempt 2](https://github.com/kolihhan/name-kaggle/actions/runs/47469950081/attempts/2): .35380 official-only vs .36377 CE transfer vs .36564 CE+contrastive; all relevant CIs include zero; failed gate.
   - Syntax [#47486162815](https://github.com/kolihhan/name-kaggle/actions/runs/47486162815): lexical .37486 vs ordered syntax+lexical .36004; failed gate.
@@ -27,14 +23,14 @@
 
 ## 3. dot follow-up protocol
 
-1. Open this file; resolve the live HEAD of the active branch, inspect its latest commits and top dated `NOW.md` entries. Compare to last reviewed SHA; do not follow the branch name baked into older OBSERVER.md.
+1. Open this file; resolve the live HEAD of `main`, inspect its latest commits and top dated `NOW.md` entries. Compare to last reviewed SHA; do not follow the old research branch baked into historical observer instructions.
 2. For changes since last review, inspect the exact related workflow/run and output (status, metric, split, sample count, controls, cost, rescues/regressions where available). Recheck authenticated official score when accessible; otherwise mark live unknown.
 3. Report **new evidence only**: SHA + run link, result and evidence type (engineering / spent DEV / independent transfer / official score), unresolved bottleneck, and one next discriminating action. If none, report `NO_NEW_EVIDENCE`, not a recycled audit.
-4. Respect the latest explicit owner rules. Do not initiate training, submit, merge/delete branches or publish data as part of monitoring. Update the active research log only when authorized; keep this branch map current if the active branch changes.
+4. Respect the latest explicit owner rules. Do not initiate training, submit, merge/delete branches or publish data as part of monitoring. Update `main` research records only when authorized; keep this branch map current if the canonical research ref changes.
 
 ## 4. Complete branch inventory
 
-**87 branches observed across both API pages; all 87 HEAD commits resolved.** Only one current research lane is recommended for day-to-day follow-up. Other groups are navigation classifications inferred from names and latest commit messages, **not** blanket proof that experiments finished, are merged, or should be deleted. Open the original commit and result record before concluding any historical result. Git history and all branches are retained.
+**87 branches observed across both API pages; all 87 HEAD commits resolved.** This table is the pre-merge snapshot. Only main is recommended for day-to-day follow-up; the previous current research branch is now the historical merged source. Other groups are navigation classifications inferred from names and latest commit messages, **not** blanket proof that experiments finished, are merged, or should be deleted. Open the original commit and result record before concluding any historical result. Git history and all branches are retained.
 
 ### 00 — Navigation (1)
 
@@ -42,7 +38,7 @@
 |---|---|---|---|
 | [`main`](https://github.com/kolihhan/name-kaggle/tree/main) | [`503b77d`](https://github.com/kolihhan/name-kaggle/commit/503b77d911e1d834403620d246781dd7285e4bed) | 2026-11-24 | research: institutionalize low-score failure analysis rather than discarding research hypotheses; distinguish frozen recipe from mechanism |
 
-### 01 — Current standalone research (1)
+### 01 — Merged standalone research source (1)
 
 | Branch | Snapshot tip | Commit date (UTC) | Latest commit subject |
 |---|---|---|---|

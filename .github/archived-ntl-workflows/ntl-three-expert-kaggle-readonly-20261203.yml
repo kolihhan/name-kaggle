@@ -1,0 +1,58 @@
+name: NTL real252 Kaggle status and aggregate read-only
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-three-expert-kaggle-readonly-20261203.yml]
+  workflow_dispatch:
+permissions: {contents: read}
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          set -euo pipefail
+          python -m pip install -q kaggle==2.2.5 six==1.17.0
+          python - <<'PY'
+          import subprocess,re,json,tempfile
+          from pathlib import Path
+          refs=['kolihhan/ntl-three-expert-private-dev-46935097492','kolihhan/ntl-three-expert-dev-46935097492']
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          def cmd(*a):return subprocess.run(['kaggle',*a],capture_output=True,text=True,timeout=90)
+          ref=refs[0]
+          for candidate in refs:
+              p=cmd('kernels','status',candidate);s=p.stdout+p.stderr
+              status=re.findall(r'KernelWorkerStatus[.][A-Z_]+',s)
+              log('NTL_SLUG_PROBE',{'ref':candidate,'exit':p.returncode,'status':status,'forbidden':bool(re.search(r'403|forbidden|permission',s,re.I))})
+              if p.returncode==0 and status:ref=candidate;break
+          q=cmd('quota','--format','json')
+          if q.returncode==0:log('NTL_CURRENT_QUOTA',{'remaining_gpu_hours':[x['remaining'] for x in json.loads(q.stdout) if x.get('resource')=='GPU']})
+          with tempfile.TemporaryDirectory() as tmp:
+              p=cmd('kernels','output',ref,'-p',tmp,'--file-pattern',r'(^|/)(encoder_aggregate|three_expert_aggregate)[.]json$','-o')
+              fs=list(Path(tmp).rglob('*aggregate.json'))
+              log('NTL_AGGREGATE_FETCH',{'exit':p.returncode,'files':len(fs),'forbidden':bool(re.search(r'403|forbidden|permission',p.stdout+p.stderr,re.I))})
+              for f in fs:
+                  d=json.loads(f.read_text())
+                  assert d['rows']==252 and d['labels']==18 and all(d[k] is False for k in ['fit','official_submission','promotion'])
+                  assert all(abs(d['BA'][k]-v/252)<1e-9 for k,v in d['correct'].items())
+                  if f.name=='three_expert_aggregate.json':
+                      assert len(d['BA'])==5 and d['groups']==14 and abs(d['delta']-(d['rescues']-d['regressions'])/252)<1e-9
+                  elif f.name=='encoder_aggregate.json':
+                      assert len(d['BA'])==3
+                  else:continue
+                  log('NTL_VERIFIED_AGGREGATE',{'file':f.name,'data':d})
+          p=cmd('kernels','logs',ref)
+          s=p.stdout+p.stderr
+          markers=[]
+          allowed={'NTL_KAGGLE_GPU','NTL_KAGGLE_EXEC_FAILURE','NTL_THREE_PANEL','NTL_THREE_ENCODER_COMPLETE','NTL_THREE_CPU_COMPLETE','NTL_THREE_ENCODER_AGGREGATE','NTL_THREE_ATLAS_PARITY','NTL_THREE_ATLAS_PROGRESS','NTL_THREE_AUTHENTIC_RESULT','NTL_THREE_EXPERT_RESULT'}
+          for line in s.splitlines():
+              m=re.search(r'(NTL_[A-Z_]+)=([^\r\n]+)',line)
+              if m and m.group(1) in allowed:
+                  try:markers.append((m.group(1),json.loads(m.group(2))))
+                  except (ValueError,TypeError):pass
+          log('NTL_LOG_EVIDENCE',{'ref':ref,'exit':p.returncode,'markers':markers[-24:],'error_types':sorted(set(re.findall(r'\b(?:AssertionError|RuntimeError|TimeoutExpired|OutOfMemoryError|ImportError|ModuleNotFoundError|CalledProcessError|ValueError)\b',s))),'forbidden':bool(re.search(r'403|forbidden|permission',s,re.I))})
+          PY

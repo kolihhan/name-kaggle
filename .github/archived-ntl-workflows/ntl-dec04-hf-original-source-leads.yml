@@ -1,0 +1,55 @@
+name: NTL new Hugging Face original generation leads
+on:
+  push:
+    branches: [research/ntl-reset-bank-provenance-20261128]
+    paths: [.github/workflows/ntl-dec04-hf-original-source-leads.yml]
+permissions: {contents: read}
+jobs:
+  public_metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Public dataset API, file inventory and license evidence only
+        run: |
+          python - <<'PY'
+          import json,urllib.request,urllib.parse,re
+          from pathlib import Path
+          def get(url):
+              with urllib.request.urlopen(url,timeout=20) as r:return json.load(r)
+          def log(k,v):print(k+'='+json.dumps(v,sort_keys=True),flush=True)
+          base='https://huggingface.co/api/datasets'
+          q=urllib.parse.urlencode({'search':'name-that-llm','sort':'lastModified','direction':-1,'limit':40})
+          rows=get(base+'?'+q)
+          refs=['halley1812/name-that-llm-artifacts']
+          for x in rows:
+              ref=x.get('id','')
+              if re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+',ref) and not ref.startswith(('kolihhan/','yauwes/')) and ref not in refs:
+                  refs.append(ref)
+          result=[]
+          for ref in refs[:12]:
+              try:
+                  d=get(base+'/'+ref)
+                  card=d.get('cardData') or {}
+                  files=[x.get('rfilename','') for x in d.get('siblings',[]) if isinstance(x,dict)]
+                  tables=[x for x in files if re.search(r'\.(csv|parquet|jsonl)$',x,re.I) and not re.search(r'(?i)(?:^|/)(?:test|submission|train\.csv|sample_submission|predictions|oof)',x)]
+                  # Do not download potentially redistributed official competition rows, prediction caches, or credentials.
+                  # Print only public identifiers, structured license and safe filename inventory, never arbitrary README text.
+                  lic=card.get('license')
+                  if not isinstance(lic,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',lic):lic=None
+                  item={'ref':ref,'revision':d.get('sha'),'updated':d.get('lastModified'),'license':lic,'file_count':len(files),'generation_table_leads':tables[:30],'readme_present':'README.md' in files,'admitted':False}
+                  result.append(item)
+                  log('NTL_HF_LEAD',item)
+              except Exception as e:
+                  log('NTL_HF_UNAVAILABLE',{'ref':ref,'error_type':type(e).__name__})
+          out={'listing_count':len(rows),'checked':len(result),'leads':result,'admitted':0,'scope':'metadata only, no raw downloads, no weights, no official data, no inference or fit'}
+          Path('hf_leads.json').write_text(json.dumps(out,sort_keys=True))
+          log('NTL_HF_SUMMARY',{'listing_count':len(rows),'checked':len(result),'admitted':0})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ntl-hf-source-leads
+          path: hf_leads.json
+          if-no-files-found: error
+          retention-days: 7
