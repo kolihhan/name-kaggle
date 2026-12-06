@@ -1,8 +1,20 @@
 # NTL branch register / dot handoff
 
-**2026-12-06 MYT — consolidated on main.** The research branch `research/ntl-reset-bank-provenance-20261128` (snapshot `f4dacedb203e78a21104e82a4fec864d38f27ec4`) is merged into `main`; both histories are retained. Historical refs are being consolidated into a recoverable archive. Main is now the canonical entry point for monitoring and future research. Only `main` is an active NTL research branch. The [recovery archive](https://github.com/kolihhan/name-kaggle/tree/archive/ntl-history-20261206) holds the historical commits, with an exact original branch-to-SHA manifest.
+**2026-12-06 MYT — consolidated on main.** The research branch `research/ntl-reset-bank-provenance-20261128` (snapshot `f4dacedb203e78a21104e82a4fec864d38f27ec4`) is merged into `main`; both histories are retained. Historical refs have been consolidated into a recoverable archive. Main is now the canonical entry point for monitoring and future research. Only `main` is an active NTL research branch. The [recovery archive](https://github.com/kolihhan/name-kaggle/tree/archive/ntl-history-20261206) holds the historical commits, with an exact original branch-to-SHA manifest.
 
 ## 1. Start here — main is the source of truth
+
+### Cleanup completed — verified 2026-12-06
+
+**5 live branches** (83 historical NTL refs removed from the original 87; one recovery archive added):
+
+- `main` — sole active NTL research branch.
+- [`archive/ntl-history-20261206`](https://github.com/kolihhan/name-kaggle/tree/archive/ntl-history-20261206) — recovery only, manifest maps all 86 original non-main refs to exact SHAs; all 58 independently diverged tips are direct parents of the archive commit.
+- `exp/text2sql-trellis-gpu-20261125`, `infra/qlora-v7-kaggle-training-20261113`, `infra/small-agent-kaggle-relay-20261121` — unrelated project infrastructure, preserved intentionally; exclude from dot's NTL follow-up.
+
+No research history was discarded. The inventory below is the historical snapshot, not the live branch list.
+
+
 
 - Latest evidence: [NOW.md](NOW.md), current rules: [RULES.md](RULES.md), agent instructions: [AGENTS.md](AGENTS.md).
 - Read [EVALUATION_POLICY.md](EVALUATION_POLICY.md), [RESEARCH_DOCTRINE.md](RESEARCH_DOCTRINE.md), [PUBLIC_VISIBILITY.md](PUBLIC_VISIBILITY.md) and [Kaggle Research Lessons V2](https://github.com/kolihhan/kolihhan/blob/main/KAGGLE_RESEARCH_LESSONS.md) before selecting any new experiment.
