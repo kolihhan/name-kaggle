@@ -1,3 +1,11 @@
+# 2026-12-11 — Verified Public BA attribution
+
+- **.711 Public BA**, submission **#58651061**, is an **Areebbb Fingerprints/Sibling reproduction**. The [authenticated ledger run #45013518913](https://github.com/kolihhan/name-kaggle/actions/runs/45013518913) confirms the score. The [submission run #44868580251](https://github.com/kolihhan/name-kaggle/actions/runs/44868580251) confirms the source and receipt.
+- **.730 Public BA**, submission **#59044358**, is the **Pablodiegoo v29 reproduction**. [Authenticated ledger](https://github.com/kolihhan/name-kaggle/actions/runs/46163588414/attempts/2)
+- **Best independently developed score remains unverified.** This correction supersedes older attribution wording below. The research objective is **.760+**.
+
+---
+
 # 2026-12-05 — HALvest patch verifier COMPLETE, negative
 
 Authenticated [run #47490255591](https://github.com/kolihhan/name-kaggle/actions/runs/47490255591), job145581116966 SUCCESS; actual pinned public checkpoint revision29cc0dc69fc672b061c9912af99d0e0c4cd6c05c, 1845020382 bytes, 138 admitted tensors via restricted loader, strict encoder/head load and all468 reference/query texts completed. No truncation. Same-weight global pooled BA .0833333 (21/252), local patch BA .0793651 (20/252), delta -.00396825, paired prompt CI95[-.02380952,.01984127], 4 rescues/5 regressions, shuffled label BA .05691964. Frozen gate FALSE. CPU 132.6001s, no GPU/training/submission. Retire exact frozen human-author transfer recipe; does not refute all trainable token-level attribution. Human authorship retrieval success does not establish fine-grained LLM identity transfer. Spent publisher panel, not independent or official hidden score. .730 attributed reproduction, .711 own, .760 goal unchanged.
