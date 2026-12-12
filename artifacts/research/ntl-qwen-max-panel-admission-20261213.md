@@ -1,0 +1,5 @@
+# NTL external panel admission: Qwen Max v1, 2026-12-13 MYT
+
+**Decision: reject as an independent full-18 evaluation panel.** Read the header and checked the model/version fields of all 469 rows in [the pinned Kaggle dataset v1 file](https://www.kaggle.com/api/v1/datasets/download/c0nn1e/ntl-qwen38-max-thinking-passages/generations.csv?datasetVersionNumber=1). Every row declares `qwen3.8-max` in both fields. Declared coverage is one class, not 18. SHA-256: `005f92dc10a0ccbacb3ab7a3737f07a0dc857cfb1a4f7b9808abfd564f641ded`. [Kaggle metadata](https://www.kaggle.com/datasets/c0nn1e/ntl-qwen38-max-thinking-passages) lists CC BY-SA 4.0; this does not independently establish upstream model terms or authenticated served IDs.
+
+Class coverage determines this decision. Exposure, provider receipts and prompt/source independence were not established. No joining with unrelated single-class pools to manufacture a matched holdout, no training and no scored inference. Only reconsider if a new version provides materially different full-class matched data and provenance. A/A, A/B and submission were not executed.
