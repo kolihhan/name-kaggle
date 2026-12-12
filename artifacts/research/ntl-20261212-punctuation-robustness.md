@@ -1,0 +1,5 @@
+# Matched CPU punctuation stress test
+
+Frozen code d04a272. Command: `timeout 120 python scripts/ntl_dev_punctuation_robustness.py data/train.csv`. Existing official TRAIN SHA256 40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707. Same fitted TF-IDF LinearSVC and same rows in both arms. A sees original text, B replaces Unicode punctuation with spaces at inference. Frozen sensitivity threshold: BA drop .025 with zero repeat disagreements.
+
+Local CPU run 21632 exited 0 in 59.034 seconds. Fourth GroupKFold fold: 540 rows, 30 prompt groups, 18 labels, distinct from the first three folds used for this series' discovery and evaluations. Training used 2,159 rows from the other folds. All 540 inputs changed under perturbation. A BA .327778, B .290741, delta -.037037, 10 rescues and 30 regressions. Initial A plus nine fresh A fits had zero row disagreement. SENSITIVE. This result measures one synthetic input perturbation on historical DEV, with no untouched external or official test used.
