@@ -1,0 +1,7 @@
+# Matched-size CPU source mixture diagnostic
+
+Frozen code 695d2ca. Reused the Phase 7 parquet (SHA256 a18bfb8b14bc23ca272dcbffb5620d8df25763326488a01463ef88afc8289065) and official TRAIN (SHA256 40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707). Historical source and model identity audit in artifacts/phase2/PHASE2_EXTERNAL_DATA_RECON.md. Publisher-reported served IDs checked row by row. Existing published generations only. Dataset reuse license was historically described as best-effort CC BY 4.0, with no repository SPDX license found. This is a local diagnostic on the existing research asset. Competition-facing reuse rights remain unverified.
+
+Of 252 complete seven-label default/stop prompt groups, the first 50 sorted keys formed the fixed evaluation audience. Training arms each used 700 rows: B 100 official per label, A replaces 50 of those with 50 same-label rows from the old external source outside the eval prompt IDs. Exact normalized text overlaps rejected. This contrasts access to the eval source, with both arms evaluated on identical rows, and cannot establish independent transfer or official full18 BA.
+
+Local CPU run 44827, `python scripts/ntl_dev_source_mix.py` with pandas, pyarrow and scikit-learn. 350 rows / 50 prompts / 7 labels. Official-only B .351429, mixed A .337143, mixed gain −.014286; 43 rescues / 48 regressions. 2.758 seconds. STOP at frozen +.05 mixed-gain threshold. No data rows published.
