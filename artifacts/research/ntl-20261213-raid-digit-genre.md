@@ -1,0 +1,5 @@
+# RAID cross-genre numeric word normalization
+
+Prior SemEval shape auxiliary stays STOP at 7a26d2d. Frozen RAID script 313c3f9. Publisher train_none.csv SHA256 c5467bca6fc7f5c728c676450c7f84ce401df6c6ccc6d82c47e3b5f3c6d6fce4. Books/news train 480 rows, recipes/reviews evaluation 150 rows each with 50 matched source groups each, three publisher labels chatgpt/gpt4/llama-chat. Fixed sampling with no repetition penalty, source IDs and exact text disjoint across training and eval. Local research uses published RAID train, not the official RAID or NTL test. Public historical data; wider prior exposure unknown.
+
+Command `timeout 150 python scripts/ntl_raid_digit_genre.py /tmp/ntl-raid-train-none.csv`, CPU run 73806 exited 0 in 22.994 s. B normalizes digit runs only in word branch. Keep requires zero A/A disagreements, +.01 BA on each genre and no class drop over .02. Ten actual A fits agreed on all rows. Recipes .4400 to .4533 (+.0133), 2 rescues / 0 regressions; reviews .7400 to .7467 (+.0067), 1/0. GPT-4 flat both, ChatGPT +.02 both, Llama-chat +.02 recipes and flat reviews. STOP on reviews gain. No tuning, new follow-on, data export or competition submission.
