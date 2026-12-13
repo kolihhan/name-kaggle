@@ -1,0 +1,5 @@
+# Single RAID genre allocation confirmation
+
+Frozen code 4c59de1. Same RAID train_none CSV, A/B training and model as run 33524. Eligibility excluded previous source IDs from training and evaluation of 33524 and 73806. In sorted order, take the first 200 remaining complete source groups independently within Poetry and Wikipedia. Available 1,721 and 1,729 respectively. The original +.02 BA each, positive paired 95% lower bounds each, max .04 class recall loss and zero A/A disagreements gate stays fixed.
+
+CPU session 53582, `timeout 120 python scripts/ntl_raid_balanced_genre.py /tmp/ntl-raid-train-none.csv --confirm`, exit 0, 33.782 s. 360 fit rows per arm and 600 rows/200 groups per evaluation genre. Ten A fits agreed. Poetry BA .5450/.548333, delta +.003333, CI [−.018333,+.0250], 29 rescues / 27 regressions, recall ChatGPT .04/.11, GPT-4 .935/.845, Llama-chat .66/.69. Wikipedia BA .5800/.5550, delta −.0250, CI [−.051667,+.001667], 31/46, recall ChatGPT .14/.135, GPT-4 .82/.875, Llama-chat .78/.655. STOP. Distinct source IDs within a reused public benchmark. No further confirmation or tuning started.
