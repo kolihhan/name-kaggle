@@ -1,0 +1,5 @@
+# Controlled cross-source assignment guard
+
+Frozen code a81ad68. Same train fit and dataset files as run 5004. Evaluated the next 200 matched Code source IDs after excluding the first 100 used by 5004, 800 rows. Pair 40 groups and swap one seeded random row per group, 5% of all rows; no label-based choice. A Hungarian, B reverts only changed top-1 at raw SVC margin >=.20. Fixed gate clean loss <=.01, perturbed gain >=.03, and perturbed paired CI lower >0. Resample clean sources and, for perturbed results, swap pairs. This is balanced accuracy on class-balanced groups.
+
+CPU run 52960, `timeout 100 python scripts/ntl_p0_misgroup_guard.py /tmp/ntl-raid-train-none.csv /tmp/ntl-raid-extra-none.csv`, exit 0, 9.512 s. Clean all 800: raw .2625, A .27375, B .26375, delta −.0100, CI [−.02375,+.002531], 12 rescues / 20 regressions, raw-correct damage A/B 107/95, 64 overrides. Perturbed 160 rows in 20 swap pairs: raw .3000, A .2750, B .28125, delta +.00625, CI [−.01875,+.03125], 4/3, raw-correct damage 29/25, 11 overrides. STOP. Do not tune the guard on these rows. RAID Code four-class controlled proxy, no inference about Kaggle hidden groups.
