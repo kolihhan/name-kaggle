@@ -26,7 +26,8 @@ def classify(train, held, auxiliary):
     if auxiliary:
         views.append(("shape", TfidfVectorizer(preprocessor=shape, token_pattern=r"\S+",
                                                ngram_range=(1, 3), min_df=3, max_features=10000)))
-    model = make_pipeline(FeatureUnion(views, transformer_weights={"shape": .25}),
+    weights = {"shape": .25} if auxiliary else None
+    model = make_pipeline(FeatureUnion(views, transformer_weights=weights),
                           LinearSVC(C=1, dual=True, random_state=0))
     return model.fit(train.text, train.model).predict(held.text)
 
