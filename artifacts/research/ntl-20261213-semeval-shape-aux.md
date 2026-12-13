@@ -1,0 +1,7 @@
+# SemEval auxiliary shape CPU screen
+
+Fixed dataset revision 509a1a6a33f9ee7b0c48f9d27334086d3d8905c4, Subtask B. Train/dev parquet SHA256 respectively 449914d0e627f668eed2699d6ec04522369106f146ef9a69fa88fd441d8aa5e5 and cc90822083b73c8919f066b09673a0fb8bb9afb8377998b5d31a2fa8b4c0ea8e. Reconstructed deterministic five-machine-label samples. Train 2,700 rows from arxiv/wikihow/wikipedia, evaluate on 2,500 PeerRead dev and 2,000 Reddit train-source rows with no source or exact text overlap. Previously examined domains and potentially overlapping rows, not new independent validation or an exact replay of the 07:30 baseline.
+
+Preregistered 12d42bb. A char+word TF-IDF/SVC. B adds a fixed .25 word-shape TF-IDF branch and preserves A's views. A/A is two actual fresh fits. Retain only if A/A agrees, gain >=.01 BA on each source, and ChatGPT recall loss <=.02 on each. No evaluation-label tuning. Initial local run 11032 failed before baseline fit due to a weight referencing an absent branch. Fixed only that wiring in 2df7063.
+
+Run 66656: `PYTHONPATH=/tmp/ntl-arrow timeout 180 python scripts/ntl_semeval_shape_aux.py /tmp/ntl-semeval`. 52.890 seconds, zero A/A row disagreements. PeerRead .5456 to .5500 (+.0044), 18 rescues / 7 regressions, ChatGPT recall +.004 and all other class changes positive. Reddit .5560 to .5635 (+.0075), 21 rescues / 6 regressions, ChatGPT −.0025, davinci 0, remaining classes positive. STOP on both source gain gates. No alternate weight tried. No raw data exported, official testing or submission.
