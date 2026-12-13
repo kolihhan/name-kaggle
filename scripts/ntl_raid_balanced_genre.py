@@ -11,23 +11,27 @@ TRAIN = ("books", "news", "abstracts")
 EVAL = ("poetry", "wiki")
 
 
-def main(path):
+def main(path, confirm=False):
     started = perf_counter()
+    previous_domains = ("recipes", "reviews") if confirm else ()
+    domains_used = TRAIN + EVAL + previous_domains
     pieces = []
     for rows in pd.read_csv(path, usecols=["source_id", "model", "decoding",
                             "repetition_penalty", "domain", "generation"], chunksize=20000):
-        pieces.append(rows[rows.model.isin(MODELS) & rows.domain.isin(TRAIN + EVAL)
+        pieces.append(rows[rows.model.isin(MODELS) & rows.domain.isin(domains_used)
                            & (rows.decoding == "sampling")
                            & (rows.repetition_penalty.astype(str).str.lower() == "no")])
     data = pd.concat(pieces).dropna(subset=["source_id", "generation"])
     domains = {name: data[data.domain == name].drop_duplicates(["source_id", "model"])
-               for name in TRAIN + EVAL}
+               for name in domains_used}
 
-    def take(name, n):
+    def take(name, n, exclude=()):
         rows = domains[name]
         counts = rows.groupby("source_id").model.nunique()
-        keys = sorted(counts[counts == len(MODELS)].index)[:n]
-        assert len(keys) == n, (name, len(keys))
+        keys = sorted(set(counts[counts == len(MODELS)].index) - set(exclude))
+        if n is not None:
+            assert len(keys) >= n, (name, len(keys))
+            keys = keys[:n]
         return rows[rows.source_id.isin(keys)].sort_values(["source_id", "model"])
 
     def prepare(rows):
@@ -35,7 +39,20 @@ def main(path):
 
     a_train = prepare(pd.concat([take(name, n) for name, n in zip(TRAIN, (80, 20, 20))]))
     b_train = prepare(pd.concat([take(name, 40) for name in TRAIN]))
-    test = prepare(pd.concat([take(name, 50) for name in EVAL]))
+    if confirm:
+        past = set(a_train.source_id) | set(b_train.source_id)
+        for name, n in (("news", 80), ("books", 80), ("recipes", 50), ("reviews", 50),
+                        ("poetry", 50), ("wiki", 50)):
+            past.update(take(name, n).source_id)
+        available = {name: take(name, None, past).source_id.nunique() for name in EVAL}
+        print(json.dumps(dict(available=available)), flush=True)
+        if min(available.values()) < 200:
+            print(json.dumps(dict(decision="INSUFFICIENT_GROUPS", seconds=perf_counter()-started)))
+            return
+        test = prepare(pd.concat([take(name, 200, past) for name in EVAL]))
+        assert not set(test.source_id) & past
+    else:
+        test = prepare(pd.concat([take(name, 50) for name in EVAL]))
     assert len(a_train) == len(b_train) == 360
     for arm in (a_train, b_train):
         assert not set(arm.source_id) & set(test.source_id)
@@ -66,4 +83,4 @@ def main(path):
 
 if __name__ == "__main__":
     with threadpool_limits(1):
-        main(sys.argv[1])
+        main(sys.argv[1], "--confirm" in sys.argv[2:])
