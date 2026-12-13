@@ -1,0 +1,5 @@
+# NTL 11:30 MYT: public queue ramp qualification
+
+Observed on Kaggle: [ghazarosbarseghyan91 / NTL 0730 queue ramp, V21](https://www.kaggle.com/code/ghazarosbarseghyan91/ntl-0730-queue-ramp?scriptVersionId=381692369); the version label reads `0.733 V 21`. This is an author version label, not an authenticated leaderboard receipt and not the owner's .691 Lightning notebook. The notebook declares Apache 2.0; this does not establish rights to all weights/data. [Output](https://www.kaggle.com/code/ghazarosbarseghyan91/ntl-0730-queue-ramp/output) exposes scripts, submission.parquet and variant-proof.json; the latter is 144 bytes. No matched independent labeled logits were identified from the listing. Do not use the visible submission output as research supervision, fork the whole notebook, or treat the label as a submission result.
+
+No experiment started from this lead. Next: inspect standalone prefix/queue components and their source/model rights; only consider an independently implemented, separately admissible component and actually paired comparison. No concealed data or unauthorised compute.
