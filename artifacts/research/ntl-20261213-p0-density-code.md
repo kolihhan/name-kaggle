@@ -1,0 +1,5 @@
+# P0 group density proxy
+
+The verified historical full versus k=2 OOF archive has only Phase 7 and Phase 15, and resamples fixed predictions. Fewer than six strictly matched receipts, no Public correlation estimated. This proxy instead reruns the same injective assignment on full (4) versus disjoint seeded pairs (2), using exactly the same 400 target rows and ranker scores. Books/news train 600 rows, RAID public extra Code 100 complete source groups (ChatGPT, GPT-4, Llama-chat, Mistral-chat), group and input disjoint. Frozen code 5e987e1. Evidence threshold full minus sparse >=.03 and a positive source-cluster bootstrap lower bound.
+
+CPU run 5004, `timeout 100 python scripts/ntl_p0_group_density.py /tmp/ntl-raid-train-none.csv /tmp/ntl-raid-extra-none.csv`, exit 0, 9.173 s. Row independent .2450, full assignment .2825, sparse assignment .2550. Full minus sparse +.0275, paired 95% CI [−.0250,+.080063], 54 rescues / 43 regressions. STOP. This is a new four-class Code proxy, separate from the closed three-class sampling lane. Uses source groups supplied by RAID and makes no assumption about Kaggle hidden grouping or leaderboard correlation.
