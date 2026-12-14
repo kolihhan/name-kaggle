@@ -1,0 +1,45 @@
+name: NTL read standalone DeBERTa component metadata
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-deberta-component-metadata-20261215.yml]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 60s python -u - <<'PY'
+          import json
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          def http(e):
+              x=getattr(getattr(e,"response",None),"status_code",None) or getattr(e,"status_code",None) or getattr(e,"status",None)
+              return x if type(x) is int else None
+          req=ApiGetKernelRequest()
+          req.user_name,req.kernel_slug="bgunshui","ntl-train-deberta-b"
+          with api.build_kaggle_client() as client:
+              try:
+                  data=json.loads(client.kernels.kernels_api_client.get_kernel(req).to_json())
+                  meta=data.get("metadata") or {}
+                  fields=("id","versionNumber","isPrivate","licenseName","datasetDataSources","kernelDataSources","modelDataSources","competitionDataSources")
+                  out={k:meta[k] for k in fields if k in meta}
+                  print("kernel_metadata="+json.dumps(out),flush=True)
+              except Exception as e:
+                  print("kernel_lookup_http="+str(http(e)),flush=True)
+          try:
+              d=api.dataset_list_files("bgunshui/ntl-train-deberta-b")
+              f=getattr(d,"files",None) or getattr(d,"dataset_files",None) or []
+              names=[str(getattr(x,"name","")) for x in f]
+              allowed=("config.json","model.safetensors","tokenizer.json","README.md","LICENSE","COMPLETE.json","meta.json")
+              print("dataset_file_count="+str(len(f)),flush=True)
+              print("dataset_key_file_types="+json.dumps([k for k in allowed if any(x.rsplit("/",1)[-1]==k for x in names)]),flush=True)
+          except Exception as e:
+              print("dataset_lookup_http="+str(http(e)),flush=True)
+          PY
