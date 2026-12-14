@@ -1,0 +1,38 @@
+name: NTL verify published Halo classifier contract
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-halo-checkpoint-contract-20261215.yml]
+permissions:
+  contents: read
+jobs:
+  public-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          python -u - <<'PY'
+          import json,re,urllib.request
+          hub="https://huggingface.co"
+          repo="sangramrout/ministral3-8b-name-that-llm"
+          def get(url):
+              with urllib.request.urlopen(url,timeout=15) as r:
+                  b=r.read(1024*1024+1)
+                  assert len(b) <= 1024*1024
+                  return json.loads(b)
+          meta=get(hub+"/api/models/"+repo)
+          sha=meta["sha"]
+          assert re.fullmatch("[0-9a-f]{40}",sha)
+          files=[x["rfilename"] for x in meta.get("siblings",[]) if isinstance(x.get("rfilename"),str)]
+          raw=hub+"/"+repo+"/raw/"+sha+"/"
+          config=get(raw+"config.json")
+          lab=config.get("id2label") or {}
+          assert set(lab)=={str(i) for i in range(18)} and len(set(lab.values()))==18
+          families=("claude-","gpt-","gemini-","glm-","kimi-","qwen")
+          assert all(any(x.startswith(a) for a in families) for x in lab.values())
+          assert config.get("architectures")==["Ministral3ForSequenceClassification"]
+          assert not config.get("auto_map")
+          root_shards=sum("/" not in x and x.endswith(".safetensors") for x in files)
+          assert root_shards
+          print("contract="+json.dumps({"sha":sha,"license":meta.get("cardData",{}).get("license"),"architecture":config["architectures"][0],"classes":len(lab),"labels":list(lab.values()),"root_shards":root_shards,"result_files":[x for x in files if re.fullmatch(r"final/(results|eval_check)/[A-Za-z0-9_.-]{1,75}",x)]},sort_keys=True))
+          PY
