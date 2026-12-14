@@ -1,5 +1,7 @@
 # NTL branch register / dot handoff
 
+**Current scores, evidence, rejections, and next decision:** [RESULTS.md](RESULTS.md).
+
 ## Current branch map · 2026-12-14 MYT
 
 **Active NTL research: `main` only.** Resolve [live HEAD](https://github.com/kolihhan/name-kaggle/commits/main/) and then review the delta since the previous check. The dated refs below are pinned history, not alternative active branches. The earlier five-branch inventory is a Dec 6 snapshot, not the current count.
