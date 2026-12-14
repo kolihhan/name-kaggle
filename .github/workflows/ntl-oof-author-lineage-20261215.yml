@@ -1,0 +1,41 @@
+name: Check exact author training lineage for NTL OOF
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-oof-author-lineage-20261215.yml]
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 130s python -u - <<'PY'
+          import hashlib,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          for owner in ("pjmathematician","dhruvtibarewal"):
+              rows=api.kernels_list(user=owner,page_size=30) or []
+              refs=[r.ref for r in rows if re.fullmatch(owner+r"/[a-z0-9_-]{2,120}",getattr(r,"ref",""))]
+              print("author_count="+owner+":"+str(len(refs)))
+              named=[ref for ref in refs if re.search(r"ultrabert|l24|nlm|name-that-llm|q14|2stage",ref,re.I)]
+              named=sorted(named,key=lambda x:("train" not in x,x))
+              for ref in named[:7]:
+                  q=ApiGetKernelRequest()
+                  q.user_name,q.kernel_slug=ref.split("/")
+                  try:
+                      with api.build_kaggle_client() as x:
+                          r=x.kernels.kernels_api_client.get_kernel(q)
+                          if r.metadata.is_private: continue
+                          n=int(r.metadata.current_version_number)
+                          q.version_label=f"v{n}"
+                          p=x.kernels.kernels_api_client.get_kernel(q)
+                      s=p.to_json().lower()
+                      flags=[k for k in ("fold0","fold_0","prompt_id","groupkfold","groupshufflesplit","stratifiedgroupkfold","fold_assign","val_prompt","train_prompt","oof","passages_clean.csv","ultrabert-380m-ntl","q14v5","nlm-l24-adapters-v5","apache","license") if k in s]
+                      print("source_lineage="+ref+":"+str(n)+":"+hashlib.sha256(p.to_json().encode()).hexdigest()+":"+",".join(flags))
+                  except Exception as e:
+                      print("source_error="+type(e).__name__)
+          PY
