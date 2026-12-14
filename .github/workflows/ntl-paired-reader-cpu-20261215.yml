@@ -1,0 +1,126 @@
+name: NTL private CPU paired reader diagnostic
+run-name: NTL Q14 vs Q14+Q25 on official TRAIN
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-paired-reader-cpu-20261215.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ntl-paired-reader-cpu-20261215
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Launch one private offline labeled diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 410s python -u - <<'PY'
+          import json, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelRequest, ApiGetKernelSessionStatusRequest,
+              ApiSaveKernelRequest, KernelExecutionType,
+          )
+          owner, slug = "kolihhan", "ntl-paired-reader-cpu-20261215"
+          target = owner + "/" + slug
+          nb = json.loads("{\"cells\":[{\"cell_type\":\"code\",\"execution_count\":null,\"metadata\":{},\"outputs\":[],\"source\":\"import csv, hashlib, json, zipfile\\nfrom pathlib import Path\\nimport numpy as np\\nroot = Path(\\\"/kaggle/input\\\")\\ndigest = {\\\"q14_seth\\\": \\\"1cc80ed142ef36c78bf57d6ce6cb8ffb3088df60a9995c0875ba3d194b13c526\\\",\\n          \\\"q25_v5e2\\\":\\\"06f6db684f7ac5be365e9e97ef5b381e819736d9ab5cea65e8ae85b50d3df27e\\\"}\\ndef one(paths, reason):\\n    items=list(paths)\\n    assert len(items)==1, reason + \\\"_count_\\\" + str(len(items))\\n    return items[0]\\ndef norm(x):\\n    return x.decode(\\\"utf-8\\\") if isinstance(x,bytes) else str(x)\\ndef load_arm(name):\\n    asset=one(root.rglob(f\\\"oof__{name}__stage1_on_train.npz\\\"),\\\"arm_\\\"+name)\\n    assert asset.stat().st_size <= 1_000_000 and hashlib.sha256(asset.read_bytes()).hexdigest()==digest[name], \\\"input_hash_mismatch\\\"\\n    with zipfile.ZipFile(asset) as z:\\n        assert all(z.getinfo(x+\\\".npy\\\").file_size <= 1_000_000 for x in (\\\"ids\\\",\\\"labels\\\",\\\"lp\\\"))\\n    with np.load(asset,allow_pickle=False) as z:\\n        ids=[norm(i) for i in z[\\\"ids\\\"]]; labels=[norm(l) for l in z[\\\"labels\\\"]]\\n        x=np.asarray(z[\\\"lp\\\"],dtype=np.float64)\\n    assert len(ids)==len(set(ids))==2699 and len(labels)==len(set(labels))==18\\n    assert x.shape==(2699,18) and np.isfinite(x).all(), \\\"score_shape_or_values\\\"\\n    return ids,labels,x\\ndef standardized(x):\\n    sd=x.std(axis=1,keepdims=True)\\n    assert (sd>0).all(), \\\"zero_variance_row\\\"\\n    return (x-x.mean(axis=1,keepdims=True))/sd\\ndef marker(stage, **data):\\n    print(json.dumps(dict(stage=stage,**data),sort_keys=True),flush=True)\\nmarker(\\\"asset_hash_check\\\")\\nids,labels,A=load_arm(\\\"q14_seth\\\")\\nids_b,labels_b,Q=load_arm(\\\"q25_v5e2\\\")\\nassert ids==ids_b and labels==labels_b, \\\"rows_or_label_order\\\"\\ntrain=one((p for p in (root/\\\"competitions/name-that-llm/train.csv\\\",root/\\\"name-that-llm/train.csv\\\") if p.is_file()),\\\"exact_official_train\\\")\\nwith train.open(encoding=\\\"utf-8-sig\\\",newline=\\\"\\\") as f:\\n    reader=csv.DictReader(f)\\n    assert {\\\"id\\\",\\\"prompt_id\\\",\\\"model\\\"} <= set(reader.fieldnames or ()), \\\"unexpected_train_schema\\\"\\n    rows={row[\\\"id\\\"]:(row[\\\"prompt_id\\\"],row[\\\"model\\\"]) for row in reader}\\nassert set(rows)==set(ids) and set(y for _,y in rows.values())==set(labels), \\\"exact_truth_or_classes_not_equal\\\"\\ngroups,group_index=np.unique([rows[i][0] for i in ids],return_inverse=True)\\nassert len(groups)==150, \\\"unexpected_prompt_group_count\\\"\\nidx={l:i for i,l in enumerate(labels)}\\ny=np.array([idx[rows[i][1]] for i in ids])\\np=A.argmax(axis=1)\\nq=(standardized(A)+standardized(Q)).argmax(axis=1)\\nac=p==y; bc=q==y\\ncnt=np.zeros((150,18),int); aa=cnt.copy(); bb=cnt.copy()\\nfor i in range(len(y)):\\n    j,k=group_index[i],y[i];cnt[j,k]+=1;aa[j,k]+=int(ac[i]);bb[j,k]+=int(bc[i])\\nbase=float(np.mean(aa.sum(axis=0)/cnt.sum(axis=0)))\\ncandidate=float(np.mean(bb.sum(axis=0)/cnt.sum(axis=0)))\\nrng=np.random.default_rng(1215)\\nsample=rng.integers(0,150,(2000,150))\\nden=cnt[sample].sum(axis=1)\\nci=np.quantile(((bb-aa)[sample].sum(axis=1)/den).mean(axis=1),[0.025,.975])\\nresult=dict(stage=\\\"paired_train_diagnostic\\\",rows=2699,prompt_groups=150,classes=18,q14_ba=base,combined_ba=candidate,delta=candidate-base,ci95=[float(i) for i in ci],rescues=int((~ac&bc).sum()),regressions=int((ac&~bc).sum()),q14_vs_q25_disagreement=int((p!=Q.argmax(axis=1)).sum()),advance_signal=bool(candidate>base and ci[0]>0),not_clean_oof=True,not_lb=True)\\nassert result[\\\"q14_vs_q25_disagreement\\\"]==840, \\\"disagreement_mismatch\\\"\\nmarker(**result)\\nPath(\\\"/kaggle/working/paired-summary.json\\\").write_text(json.dumps(result,sort_keys=True)+\\\"\\\\n\\\")\\n\"}],\"metadata\":{\"kernelspec\":{\"display_name\":\"Python 3\",\"language\":\"python\",\"name\":\"python3\"},\"language_info\":{\"name\":\"python\",\"version\":\"3\"}},\"nbformat\":4,\"nbformat_minor\":4}")
+          compile(nb['cells'][0]['source'], 'ntl-paired-reader.ipynb', 'exec')
+          def status_code(exc):
+              return (getattr(getattr(exc, "response", None), "status_code", None)
+                      or getattr(exc, "status_code", None) or getattr(exc, "status", None))
+          def select(cls, version=None):
+              r = cls()
+              r.user_name, r.kernel_slug = owner, slug
+              if version:
+                  r.version_label = version
+              return r
+          with api.build_kaggle_client() as x:
+              kernels = x.kernels.kernels_api_client
+              try:
+                  existing = kernels.get_kernel(select(ApiGetKernelRequest))
+              except Exception as e:
+                  code = status_code(e)
+                  print("target_lookup_http=" + str(code))
+                  if str(code) not in ("403", "404"):
+                      print("absence_not_proven_no_write")
+                      raise SystemExit(2)
+                  # The API can hide missing notebooks behind 403. Do not trust
+                  # that as absence: prove access to our old private control and
+                  # require the authenticated owned-catalog exact search to be empty.
+                  control = ApiGetKernelRequest()
+                  control.user_name = owner
+                  control.kernel_slug = "ntl-v36-csim-stage-diagnostic-500-20261128"
+                  control.version_label = "v1"
+                  try:
+                      m = kernels.get_kernel(control).metadata
+                      if not int(m.id) or not m.is_private:
+                          raise ValueError("wrong_identity_control")
+                      mine = api.kernels_list(mine=True, search=slug, page_size=50)
+                  except Exception as err:
+                      print("owned_catalog_check_failed_no_write=" + type(err).__name__)
+                      raise SystemExit(2)
+                  if not isinstance(mine, (list,tuple)) or len(mine):
+                      print("owned_catalog_not_empty_no_write")
+                      raise SystemExit(2)
+                  print("owned_control_verified=true owned_target_catalog_empty=true")
+              else:
+                  print("target_lookup_returned_no_write")
+                  raise SystemExit(2)
+              req = ApiSaveKernelRequest()
+              req.slug, req.new_title = target, "NTL Paired Reader CPU 20261215"
+              req.text = json.dumps(nb, ensure_ascii=False)
+              req.language, req.kernel_type = "python", "notebook"
+              req.enable_gpu, req.enable_tpu, req.enable_internet, req.is_private = False, False, False, True
+              req.session_timeout_seconds = 240
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.competition_data_sources = ["name-that-llm"]
+              req.dataset_data_sources = ["siddhantrajhans/name-that-llm-pipeline-code/1"]
+              wire = json.loads(req.to_json())
+              assert wire.get("sessionTimeoutSeconds") == 240
+              assert all(not wire.get(k) for k in ("enableGpu","enableTpu"))
+              assert wire.get("isPrivate") is True and not wire.get("machineShape")
+              assert not wire.get("enableInternet")
+              assert not any((req.kernel_data_sources, req.model_data_sources))
+              assert req.competition_data_sources == ["name-that-llm"]
+              assert req.dataset_data_sources == ["siddhantrajhans/name-that-llm-pipeline-code/1"]
+              print("one_write_begin cpu=true private=true internet=false timeout_seconds=240 train_only_logic=true", flush=True)
+              try:
+                  receipt = kernels.save_kernel(req)
+              except Exception as e:
+                  print("write_receipt_unknown_no_retry=" + type(e).__name__, flush=True)
+                  raise SystemExit(3)
+              a = json.loads(receipt.to_json())
+              flags = {k:bool(v) for k,v in a.items() if k.lower().startswith("invalid") or k.lower()=="error"}
+              print("write_response=" + json.dumps({"version":a.get("versionNumber"),"validation_flags":flags}))
+              if any(flags.values()):
+                  raise SystemExit(4)
+              last = ""
+              final = ""
+              for _ in range(18):
+                  try:
+                      res = kernels.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest, "v1"))
+                      d = json.loads(res.to_json())
+                      state = str(d.get("status", "")).lower()
+                      if state != last:
+                          print("probe_status=" + state[:30])
+                          last = state
+                      if state in ("complete","completed","succeeded","success","error","failed","cancelled","canceled"):
+                          final = state
+                          break
+                  except Exception as e:
+                      print("observe_error_class=" + type(e).__name__)
+                  time.sleep(12)
+              if final not in ("complete","completed","succeeded","success"):
+                  print("terminal_or_pending=" + (final or last or "unknown"))
+                  raise SystemExit(5 if final else 0)
+          PY
