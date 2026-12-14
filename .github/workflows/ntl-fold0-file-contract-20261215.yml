@@ -1,0 +1,39 @@
+name: NTL verify pinned fold-0 files and license
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-fold0-file-contract-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          r="kunalinfinite/ntl-qwen3-14b-full-9b923506ff72"
+          v=r+"/transformers/fold0-val20"
+          m=json.loads(api.model_get(r).to_json())
+          a=json.loads(api.model_instance_get(v).to_json())
+          assert m.get("ref")==r and a.get("id")==773163 and a.get("versionNumber")==1
+          for src in (m,a):
+              for k in ("description","usage","licenseName","license","provenanceSources"):
+                  s=src.get(k)
+                  if isinstance(s,str):
+                      # Emit only the publisher's bounded public metadata, never environment or full SDK responses.
+                      print("public_"+k+"="+json.dumps(s[:900]))
+          f=api.model_instance_version_files(v+"/1",page_size=30)
+          if f is None:
+              raise SystemExit("no version file list")
+          x=json.loads(f.to_json())
+          for item in (x.get("files") or x.get("modelInstanceVersionFiles") or []):
+              n=item.get("name","")
+              if re.fullmatch(r"[A-Za-z0-9_./+-]{1,180}",n):
+                  print("version_file="+json.dumps({"name":n,"bytes":item.get("totalBytes",item.get("size"))}))
+          print("more_pages="+str(bool(x.get("nextPageToken"))).lower())
+          PY
