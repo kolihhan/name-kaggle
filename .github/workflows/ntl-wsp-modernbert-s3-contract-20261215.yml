@@ -1,0 +1,39 @@
+name: NTL verify KingDamon WSP S3 native checkpoint v1
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-wsp-modernbert-s3-contract-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json,re
+          from kaggle import api
+          r="kingdamon/name-that-llm-wsp-transformer"
+          v=r+"/transformers/wsp-modernbert-s3"
+          m=json.loads(api.model_get(r).to_json())
+          a=json.loads(api.model_instance_get(v).to_json())
+          assert m.get("ref")==r and a.get("id")==792586 and a.get("versionNumber")==1
+          for src in (m,a):
+              for k in ("description","usage","licenseName","license","provenanceSources"):
+                  s=src.get(k)
+                  if isinstance(s,str):
+                      # Emit only the publisher's bounded public metadata, never environment or full SDK responses.
+                      print("public_"+k+"="+json.dumps(s[:900]))
+          f=api.model_instance_version_files(v+"/1",page_size=30)
+          if f is None:
+              raise SystemExit("no version file list")
+          x=json.loads(f.to_json())
+          for item in (x.get("files") or x.get("modelInstanceVersionFiles") or []):
+              n=item.get("name","")
+              if re.fullmatch(r"[A-Za-z0-9_./+-]{1,180}",n):
+                  print("version_file="+json.dumps({"name":n,"bytes":item.get("totalBytes",item.get("size"))}))
+          print("more_pages="+str(bool(x.get("nextPageToken"))).lower())
+          PY
