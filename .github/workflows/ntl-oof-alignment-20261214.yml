@@ -1,0 +1,59 @@
+name: NTL public OOF alignment (no labels)
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/ntl-oof-alignment-20261214.yml"]
+permissions: {}
+jobs:
+  alignment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare exact row alignment and prediction disagreement
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ast, hashlib, io, math, struct, urllib.request, zipfile
+          base = "https://www.kaggle.com/api/v1/datasets/download/siddhantrajhans/name-that-llm-pipeline-code/"
+          # GO: compatible row alignment + >=5% disagreements permits a separately
+          # approved labelled diagnostic. Otherwise retire this pair. No labels or pickles run.
+          def read_array(z, name):
+              item = z.getinfo(name + ".npy")
+              assert item.file_size <= 1000000
+              data = z.read(item)
+              assert data[:6] == b"\x93NUMPY"
+              version = data[6]
+              assert version in (1, 2, 3)
+              size = 2 if version == 1 else 4
+              end = 8 + size + int.from_bytes(data[8:8+size], "little")
+              hdr = ast.literal_eval(data[8+size:end].decode("utf8").strip())
+              return hdr, data[end:]
+          def read_member(member):
+              filename = f"oof__{member}__stage1_on_train.npz"
+              with urllib.request.urlopen(base + filename + "?datasetVersionNumber=1", timeout=25) as remote:
+                  raw = remote.read(1000001)
+              assert len(raw) <= 1000000
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  IDs, ids = read_array(z, "ids")
+                  Labels, labels = read_array(z, "labels")
+                  P, buf = read_array(z, "lp")
+                  assert IDs["shape"] == (2699,) and Labels["shape"] == (18,)
+                  assert P["shape"] == (2699, 18) and not P["fortran_order"]
+                  fmt = {"<f4":"<18f","<f8":"<18d"}[P["descr"]]
+                  top = []
+                  for row in struct.iter_unpack(fmt, buf):
+                      assert all(math.isfinite(v) for v in row)
+                      top.append(max(range(18), key=row.__getitem__))
+                  assert len(top) == 2699
+              print(member, "sha256", hashlib.sha256(raw).hexdigest(), flush=True)
+              return (IDs, ids, Labels, labels), top
+          a, p = read_member("q14_seth")
+          ar, pr = read_member("q14_seth")
+          b, q = read_member("q25_v5e2")
+          assert ar == a and pr == p
+          aligned = a == b
+          n = sum(x != y for x,y in zip(p,q)) if aligned else None
+          print(f"same_asset_repeat=True aligned={aligned} rows={len(p)} classes=18 disagreements={n}")
+          print("candidate_for_labelled_diagnostic=" + str(n is not None and n/len(p) >= .05))
+          print("Predictions only; no ground truth, no accuracy, and no V29 comparison.")
+          PY
