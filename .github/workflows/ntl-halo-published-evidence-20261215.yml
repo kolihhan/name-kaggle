@@ -1,0 +1,37 @@
+name: Compare pinned public Halo prediction releases
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-halo-published-evidence-20261215.yml]
+permissions:
+  contents: read
+jobs:
+  cpu-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          python -u - <<'PY'
+          import json,urllib.request
+          rev="debd296bfc4091a43c5bde00905206c2805e47eb"
+          root="https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/"+rev+"/final/eval_check/"
+          def get(name):
+              with urllib.request.urlopen(root+name,timeout=15) as r:
+                  b=r.read(512*1024+1)
+              assert len(b)<=512*1024
+              d=json.loads(b)
+              p=d["predictions"]
+              assert len(p)==540
+              rows={x["id"]:(x["label"],x["pred"]) for x in p}
+              assert len(rows)==540
+              return rows
+          a,b=get("final_local_seed0.json"),get("final_hub_seed1.json")
+          assert a.keys()==b.keys()
+          assert all(a[k][0]==b[k][0] for k in a)
+          assert len({v[0] for v in a.values()})==18
+          same=sum(a[k][1]==b[k][1] for k in a)
+          ca=sum(y==p for y,p in a.values())
+          cb=sum(y==p for y,p in b.values())
+          sb=sum(y!=p and y.split("-")[0]==p.split("-")[0] for y,p in b.values())
+          print("halo_paired="+json.dumps(dict(rows=len(a),same=same,local_correct=ca,hub_correct=cb,rescues=sum(a[k][0]!=a[k][1] and b[k][0]==b[k][1] for k in a),regressions=sum(a[k][0]==a[k][1] and b[k][0]!=b[k][1] for k in a),same_lab_hub_errors=sb,other_lab_hub_errors=len(b)-cb-sb,go_package=(same==540)),sort_keys=True))
+          PY
