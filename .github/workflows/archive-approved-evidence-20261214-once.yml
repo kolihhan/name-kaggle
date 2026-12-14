@@ -1,0 +1,123 @@
+name: Archive approved evidence refs once
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/archive-approved-evidence-20261214-once.yml"]
+permissions:
+  contents: write
+  pull-requests: read
+concurrency:
+  group: archive-approved-evidence-20261214-once
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.repository == 'kolihhan/name-kaggle' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Archive fourteen fixed refs and independently verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          repo = "kolihhan/name-kaggle"
+          entries = {
+            "research/evidence-20261213-1130": "321853afc6d7836b063e11bce9f8b46104ac0037",
+            "research/evidence-20261213-1200": "a4b65185f51e58f559f732a659b6e0693960aa60",
+            "research/evidence-20261213-1230": "6dee3d96073b0cb103ec1a07995c1b76cfe946eb",
+            "research/evidence-20261213-1300": "d49d37fa70e07cda7936386d617ee839091496e8",
+            "research/evidence-20261213-1330": "cbd7a6f15a5176a49291edf8ac396ed6807bf9b0",
+            "research/evidence-20261213-1400": "99a728ec926e897f26b93ec756a53c64f8f500a1",
+            "research/evidence-20261213-1430": "18d28a8f618f1f34e3571fe1273c1e76f7444cc2",
+            "research/evidence-20261213-1500": "6ce8566ca24ae88455629d7f74ab984a3de53f03",
+            "research/evidence-20261213-1530": "2fdbf63ee94778585c55dc2d55c87e1842bcc066",
+            "research/evidence-20261213-1600": "e082cdf3bcbc09e72540f2db28f46d7c284a42b1",
+            "research/evidence-20261213-1630": "47c526d9aaa9acb8aefe83874272532e15f42ac5",
+            "research/evidence-20261213-1700": "89d55d4c117340db118d6500e4997fc3cea1856f",
+            "research/evidence-20261213-1730": "1cf24173ec435ed5ca5abf7aa7aa9aa69ea3971c",
+            "research/evidence-20261213-1800": "a0b0994e8afbee6a2f7d3bd0b975b4dd5b7abf55"
+          }
+          assert len(entries) == 14 and all(re.fullmatch(r"research/evidence-20261213-\d{4}", b) and re.fullmatch(r"[0-9a-f]{40}", s) for b, s in entries.items())
+          assert os.environ["GITHUB_REPOSITORY"] == repo and os.environ["GITHUB_REF"] == "refs/heads/main" and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+          token = os.environ["GH_TOKEN"]
+          origin = f"https://github.com/{repo}.git"
+          api_base = f"https://api.github.com/repos/{repo}"
+          tag_refs = {"tags/archive/" + b.split("/")[-1]: s for b, s in entries.items()}
+          assert len(tag_refs) == 14
+          
+          def api(method, path="", payload=None, not_found=False):
+              req = urllib.request.Request(api_base + path, headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "bounded-branch-archive"
+              }, data=None if payload is None else json.dumps(payload).encode(), method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as res:
+                      return json.load(res)
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 404 and not_found:
+                      return None
+                  raise RuntimeError(f"{method} {path}: HTTP {exc.code}") from None
+          
+          def tags():
+              found = {}
+              for tag, sha in tag_refs.items():
+                  obj = api("GET", "/git/ref/" + tag, not_found=True)
+                  if obj is not None:
+                      if obj["ref"] != "refs/" + tag or obj["object"] != {"sha": sha, "type": "commit", "url": obj["object"]["url"]}:
+                          raise RuntimeError(f"Archive tag mismatch: {tag}")
+                      found[tag] = sha
+              return found
+          
+          def precheck():
+              if api("GET")["default_branch"] != "main" or api("GET", "/pulls?state=open&per_page=1"):
+                  raise RuntimeError("Default branch changed or a pull request is open; refusing every deletion")
+              for b, sha in entries.items():
+                  obj = api("GET", "/branches/" + urllib.parse.quote(b, safe=""))
+                  if obj["name"] != b or obj["protected"] is not False or obj["commit"]["sha"] != sha:
+                      raise RuntimeError(f"Protected or changed branch: {b}")
+          
+          precheck()
+          existing = tags()
+          if existing:
+              raise RuntimeError("Archive tag(s) already present. Readback needed; no changes made.")
+          for tag, sha in tag_refs.items():
+              obj = api("POST", "/git/refs", {"ref":"refs/" + tag,"sha":sha})
+              if obj["ref"] != "refs/" + tag or obj["object"]["sha"] != sha or obj["object"]["type"] != "commit":
+                  raise RuntimeError(f"Tag creation response mismatch: {tag}")
+          if tags() != tag_refs:
+              raise RuntimeError("Could not independently confirm all 14 tags; refusing every deletion")
+          print("VERIFIED 14 archive tags at their approved commits", flush=True)
+          precheck()
+          encoded = base64.b64encode(("x-access-token:" + token).encode()).decode()
+          env = os.environ.copy()
+          env.pop("GH_TOKEN",None)
+          env.update({"GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"http.https://github.com/.extraHeader","GIT_CONFIG_VALUE_0":"AUTHORIZATION: basic " + encoded})
+          subprocess.run(["git","init","-q"], check=True)
+          leases = [f"--force-with-lease=refs/heads/{b}:{sha}" for b, sha in entries.items()]
+          deletes = [f":refs/heads/{b}" for b in entries]
+          result = subprocess.run(["git","push","--atomic",*leases,origin,*deletes],env=env,text=True,capture_output=True,timeout=75)
+          if result.returncode:
+              print(result.stderr.replace(token,"[redacted]").replace(encoded,"[redacted]")[:3000],flush=True)
+              raise RuntimeError("Atomic leased deletion failed; no retry")
+          for b in entries:
+              if api("GET", "/git/ref/heads/"+b, not_found=True) is not None:
+                  raise RuntimeError(f"Branch still present: {b}")
+          if tags() != tag_refs:
+              raise RuntimeError("Post-delete readback did not confirm every archive tag")
+          print("COMPLETE: 14 exact tags, 14 approved branch refs removed")
+          PY
