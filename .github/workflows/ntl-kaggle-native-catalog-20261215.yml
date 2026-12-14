@@ -1,0 +1,29 @@
+name: NTL read-only Kaggle native checkpoint catalog
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-kaggle-native-catalog-20261215.yml]
+permissions:
+  contents: read
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 90s python -u - <<'PY'
+          import re,subprocess
+          for flag,value in [("--owner","sangramrout"),("--search","ministral3-8b-name-that-llm"),("--search","name-that-llm"),("--owner","qasminumber")]:
+              p=subprocess.run(["kaggle","models","list",flag,value,"--csv"],capture_output=True,text=True,timeout=20)
+              refs=sorted(set(re.findall(r"(?im)^([a-z0-9_-]+/[a-z0-9_-]+)(?=,)",p.stdout)))
+              header=bool(re.search(r"(?im)^ref,",p.stdout))
+              print("catalog",flag,value,"rc",p.returncode,"csv",header,"refs",len(refs))
+              for ref in refs[:20]:
+                  print("catalog_ref="+ref)
+              if p.returncode:
+                  print("catalog_lookup_failed=true")
+          PY
