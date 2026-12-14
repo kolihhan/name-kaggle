@@ -1,0 +1,73 @@
+name: NTL read exact paired diagnostic result
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-paired-reader-readback-20261215.yml]
+permissions:
+  contents: read
+jobs:
+  readback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --quiet kaggle==2.2.5
+          timeout 80s python -u - <<'PY'
+          import json, math
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          req = ApiListKernelSessionOutputRequest()
+          req.user_name, req.kernel_slug, req.version_label = "kolihhan", "ntl-paired-reader-cpu-20261215", "v1"
+          with api.build_kaggle_client() as client:
+              raw = client.kernels.kernels_api_client.list_kernel_session_output(req).to_json()
+          decoder = json.JSONDecoder()
+          found = []
+          def walk(v, depth=0):
+              if depth > 12:
+                  return
+              if isinstance(v, dict):
+                  if v.get("stage") == "paired_train_diagnostic":
+                      found.append(v)
+                      return
+                  for x in v.values():
+                      walk(x, depth+1)
+              elif isinstance(v, list):
+                  for x in v:
+                      walk(x, depth+1)
+              elif isinstance(v, str):
+                  for i, ch in enumerate(v):
+                      if ch not in ('{','['):
+                          continue
+                      try:
+                          x, _ = decoder.raw_decode(v, i)
+                      except ValueError:
+                          continue
+                      walk(x, depth+1)
+          walk(json.loads(raw))
+          keys = ("stage","rows","prompt_groups","classes","q14_ba","combined_ba","delta","ci95","rescues","regressions","q14_vs_q25_disagreement","advance_signal","not_clean_oof","not_lb")
+          clean = {}
+          for r in found:
+              if not all(k in r for k in keys):
+                  continue
+              if [r[k] for k in ("rows","prompt_groups","classes","q14_vs_q25_disagreement")] != [2699,150,18,840]:
+                  continue
+              if not all(r[k] is True for k in ("not_clean_oof","not_lb")):
+                  continue
+              if not all(type(r[k]) is int and 0 <= r[k] <= 2699 for k in ("rescues","regressions")):
+                  continue
+              if not isinstance(r["ci95"], list) or len(r["ci95"]) != 2:
+                  continue
+              if not all(type(x) in (int,float) and math.isfinite(x) and -1 <= x <= 1 for x in [r["q14_ba"],r["combined_ba"],r["delta"],*r["ci95"]]):
+                  continue
+              if type(r["advance_signal"]) is not bool:
+                  continue
+              encoded = json.dumps({k:r[k] for k in keys},sort_keys=True)
+              clean[encoded] = True
+          if len(clean) != 1:
+              print("aggregate_readback_unverified", flush=True)
+              raise SystemExit(2)
+          print("exact_v1_aggregate=" + next(iter(clean)), flush=True)
+          PY
