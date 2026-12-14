@@ -1,0 +1,29 @@
+name: Inspect UltraBERT standalone OOF inventory read only
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-ultrabert-oof-inventory-20261215.yml]
+permissions: {}
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 75s python -u - <<'PY'
+          import csv, re, subprocess
+          for ds in ("pjmathematician/ultrabert-380m-ntl","dhruvtibarewal/nlm-l24-adapters-v5"):
+              cmd=["kaggle","datasets","files","-d",ds,"--page-size","100","--csv"]
+              p=subprocess.run(cmd,capture_output=True,text=True,timeout=24)
+              print("candidate="+ds+" listing="+str(p.returncode==0).lower())
+              if p.returncode: continue
+              rows=csv.DictReader(p.stdout.splitlines())
+              files=[x for row in rows for x in row.values() if isinstance(x,str) and re.fullmatch(r"[A-Za-z0-9_.\/-]{2,200}",x) and "." in x and not x.replace(".","").isdigit()]
+              keep=[x for x in files if re.search(r"(?:manifest|fold|oof|splits|license|notice|config|readme|meta|submission|preds)",x,re.I)]
+              print("matching_file_count="+str(len(keep)))
+              for f in keep[:60]:
+                  print("inventory="+f)
+          PY
