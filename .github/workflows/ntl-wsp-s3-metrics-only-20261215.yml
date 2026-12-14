@@ -1,0 +1,35 @@
+name: NTL WSP S3 exact small-file verification
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-wsp-s3-metrics-only-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          timeout 50s python -u - <<'PY'
+          import json,re,urllib.request,urllib.error,urllib.parse
+          base="https://www.kaggle.com/api/v1/models/kingdamon/name-that-llm-wsp-transformer/transformers/wsp-modernbert-s3/1/download/"
+          for name,expected in (("metrics.json",138),("config.json",2819)):
+              try:
+                  q=urllib.request.Request(base+name,headers={"Range":f"bytes=0-{expected-1}","Accept":"application/json"})
+                  with urllib.request.urlopen(q,timeout=16) as f:
+                      u=urllib.parse.urlsplit(f.geturl())
+                      length=f.headers.get("Content-Length")
+                      if u.scheme!="https" or not u.hostname or (length and int(length)>expected):
+                          print("small_file_refused="+name); continue
+                      b=f.read(expected+1)
+              except (OSError,ValueError) as e:
+                  print("small_file_unread="+name+":"+type(e).__name__+":"+str(getattr(e,"code",None))); continue
+              if len(b)!=expected:
+                  print("unexpected_small_file_size="+name+":"+str(len(b))); continue
+              try: obj=json.loads(b)
+              except ValueError:
+                  print("small_file_not_json="+name); continue
+              allowed={k:v for k,v in obj.items() if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{1,55}",k) and ("hash" not in k.lower()) and (type(v) in (bool,int,float))}
+              print("small_file_evidence="+json.dumps({"file":name,"numeric_fields":allowed,"model_type":obj.get("model_type") if obj.get("model_type") in ("modernbert","deberta-v2") else None,"label_count":len(obj.get("id2label",{})) if isinstance(obj.get("id2label"),dict) else None,"remote_code":bool(obj.get("auto_map"))},sort_keys=True))
+          PY
