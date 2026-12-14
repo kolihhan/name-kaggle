@@ -1,0 +1,49 @@
+name: NTL WSP exact public Cycle 8 provenance check
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-wsp-cycle8-exact-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 150s python -u - <<'PY'
+          import hashlib,json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          owner="kingdamon"
+          req=ApiGetKernelRequest()
+          req.user_name=owner
+          req.kernel_slug="casmi26-wsp-cycle-8-dual-encoder-inference"
+          req.version_label="v3"
+          with api.build_kaggle_client() as x:
+              pin=x.kernels.kernels_api_client.get_kernel(req)
+          assert not pin.metadata.is_private
+          data=pin.to_json()
+          sha=hashlib.sha256(data.encode()).hexdigest()
+          print("envelope_sha="+sha)
+          assert sha=="723ed3045b3554a21d5a3d2f32ea9febacb3ad56fac04ffa3fe41e46aeb54704"
+          def strings(x):
+              if isinstance(x,dict):
+                  for v in x.values(): yield from strings(v)
+              elif isinstance(x,list):
+                  for v in x: yield from strings(v)
+              elif isinstance(x,str):
+                  yield x
+                  if x.lstrip().startswith("{"):
+                      try: y=json.loads(x)
+                      except ValueError: return
+                      if isinstance(y,dict): yield from strings(y)
+          alltext="\n".join(strings(json.loads(data)))
+          for key in ("wsp-modernbert-s3","wsp-modernbert-s2","name-that-llm-open-pool","GroupKFold","GroupShuffleSplit","train_test_split","val_prompts","prompt_id","random_state","id2label","val_acc_best","2429","270","metrics.json"):
+              print(f"lineage_marker={key}:{alltext.lower().count(key.lower())}")
+          rx=r"(?:/kaggle/input/(?:models|datasets)/)?kingdamon/[A-Za-z0-9_./-]{4,150}"
+          for ref in sorted(set(re.findall(rx,alltext,re.I)))[:30]:
+              print("author_model_or_notebook_ref="+ref.rstrip("/"))
+          PY
