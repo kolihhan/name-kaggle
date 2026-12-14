@@ -1,0 +1,45 @@
+name: NTL WSP source and fold lineage readback
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-wsp-source-lineage-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          timeout 90s python -u - <<'PY'
+          import hashlib,json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+          owner="kingdamon"
+          rows=api.kernels_list(user=owner,page_size=30) or []
+          refs=[]
+          for row in rows:
+              ref=getattr(row,"ref","")
+              if re.fullmatch(r"kingdamon/[A-Za-z0-9_-]{1,100}",ref):
+                  refs.append(ref)
+          print("owner_catalog_count="+str(len(refs)))
+          short=[x for x in refs if re.search(r"wsp|modernbert|ntl|name-that-llm|style|soup",x,re.I)][:7]
+          for ref in short:
+              req=ApiGetKernelRequest()
+              req.user_name,req.kernel_slug=ref.split("/")
+              try:
+                  with api.build_kaggle_client() as x:
+                      obj=x.kernels.kernels_api_client.get_kernel(req)
+                  m=obj.metadata
+                  v=int(m.current_version_number)
+                  assert not m.is_private
+                  req.version_label="v"+str(v)
+                  with api.build_kaggle_client() as x:
+                      pin=x.kernels.kernels_api_client.get_kernel(req)
+                  data=pin.to_json()
+                  print("source_evidence="+json.dumps({"ref":ref,"version":v,"source_bytes":len(data),"envelope_sha256":hashlib.sha256(data.encode()).hexdigest(),"flags":[k for k in ("wsp-modernbert-s3","wsp-modernbert-s2","name-that-llm-open-pool","GroupKFold","GroupShuffleSplit","train_test_split","val_prompts","prompt_id","random_state","id2label","val_acc_best","2429","270","metrics.json") if k in data]}))
+              except Exception as e:
+                  print("source_read_error="+type(e).__name__)
+          PY
