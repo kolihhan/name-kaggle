@@ -1,5 +1,32 @@
 # NTL branch register / dot handoff
 
+## Current branch map · 2026-12-14 MYT
+
+**Active NTL research: `main` only.** Resolve [live HEAD](https://github.com/kolihhan/name-kaggle/commits/main/) and then review the delta since the previous check. The dated refs below are pinned history, not alternative active branches. The earlier five-branch inventory is a Dec 6 snapshot, not the current count.
+
+The 14 time-stamped evidence refs each modify Markdown only. New evidence and decisions belong in a ledger file on the canonical branch; do not create a branch for each scheduled check. Isolate changes that need review in a task branch, and do not promote a tool branch or historical experiment to active status without a real reason. No branch or workflow was removed, replayed, or merged by this update.
+
+| Ref at checkpoint | Pinned commit | Ahead / behind | Use |
+| --- | --- | --- | --- |
+| `impl/scientisttwo-ntl-gate` | [`4264db57`](https://github.com/kolihhan/name-kaggle/commit/4264db579300cfa0331c603c98350fd161351a5b) | 1 / 1 | Unmerged review; not active |
+| `research/evidence-20261213-1130` | [`321853af`](https://github.com/kolihhan/name-kaggle/commit/321853afc6d7836b063e11bce9f8b46104ac0037) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1200` | [`a4b65185`](https://github.com/kolihhan/name-kaggle/commit/a4b65185f51e58f559f732a659b6e0693960aa60) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1230` | [`6dee3d96`](https://github.com/kolihhan/name-kaggle/commit/6dee3d96073b0cb103ec1a07995c1b76cfe946eb) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1300` | [`d49d37fa`](https://github.com/kolihhan/name-kaggle/commit/d49d37fa70e07cda7936386d617ee839091496e8) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1330` | [`cbd7a6f1`](https://github.com/kolihhan/name-kaggle/commit/cbd7a6f15a5176a49291edf8ac396ed6807bf9b0) | 2 / 0 | Historical evidence only |
+| `research/evidence-20261213-1400` | [`99a728ec`](https://github.com/kolihhan/name-kaggle/commit/99a728ec926e897f26b93ec756a53c64f8f500a1) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1430` | [`18d28a8f`](https://github.com/kolihhan/name-kaggle/commit/18d28a8f618f1f34e3571fe1273c1e76f7444cc2) | 2 / 0 | Historical evidence only |
+| `research/evidence-20261213-1500` | [`6ce8566c`](https://github.com/kolihhan/name-kaggle/commit/6ce8566ca24ae88455629d7f74ab984a3de53f03) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1530` | [`2fdbf63e`](https://github.com/kolihhan/name-kaggle/commit/2fdbf63ee94778585c55dc2d55c87e1842bcc066) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1600` | [`e082cdf3`](https://github.com/kolihhan/name-kaggle/commit/e082cdf3bcbc09e72540f2db28f46d7c284a42b1) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1630` | [`47c526d9`](https://github.com/kolihhan/name-kaggle/commit/47c526d9aaa9acb8aefe83874272532e15f42ac5) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1700` | [`89d55d4c`](https://github.com/kolihhan/name-kaggle/commit/89d55d4c117340db118d6500e4997fc3cea1856f) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1730` | [`1cf24173`](https://github.com/kolihhan/name-kaggle/commit/1cf24173ec435ed5ca5abf7aa7aa9aa69ea3971c) | 1 / 0 | Historical evidence only |
+| `research/evidence-20261213-1800` | [`a0b0994e`](https://github.com/kolihhan/name-kaggle/commit/a0b0994e8afbee6a2f7d3bd0b975b4dd5b7abf55) | 1 / 0 | Historical evidence only |
+| `research/ntl-cpu-dev-evidence-20261212` | [`d242cd59`](https://github.com/kolihhan/name-kaggle/commit/d242cd59dc37bf45113464e82e3a70902c5e82dd) | 33 / 0 | Historical experiment; not active |
+| `research/ntl-gpttrace-pipeline-20261213` | [`517f8181`](https://github.com/kolihhan/name-kaggle/commit/517f81818719ef8cdd932db7bb4888581129392f) | 1 / 0 | Historical experiment; not active |
+| `research/ntl-maabench-sibling-20261213` | [`e204b6b0`](https://github.com/kolihhan/name-kaggle/commit/e204b6b0913682a1a5098f2fc36e228afc8c0b7f) | 2 / 0 | Historical experiment; not active |
+
 **2026-12-06 MYT — consolidated on main.** The research branch `research/ntl-reset-bank-provenance-20261128` (snapshot `f4dacedb203e78a21104e82a4fec864d38f27ec4`) is merged into `main`; both histories are retained. Historical refs have been consolidated into a recoverable archive. Main is now the canonical entry point for monitoring and future research. Only `main` is an active NTL research branch. The [recovery archive](https://github.com/kolihhan/name-kaggle/tree/archive/ntl-history-20261206) holds the historical commits, with an exact original branch-to-SHA manifest.
 
 ## 1. Start here — main is the source of truth
