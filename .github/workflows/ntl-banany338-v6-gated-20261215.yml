@@ -78,6 +78,21 @@ jobs:
               def acceptable(v):
                   s=str(v).lower()
                   return any(x in s for x in ('apache','cc0','cc-by','cc by','mit','bsd','open data commons','llama 3','llama3','qwen','mozilla','gpl')) and not any(x in s for x in ('non-commercial','noncommercial','cc-by-nc','cc by-nc','cc-by-nd','cc by-nd','unknown','proprietary'))
+              def license_values(obj):
+                  out=[]
+                  if isinstance(obj,dict):
+                      for k,v in obj.items():
+                          if 'license' in k.lower():
+                              if isinstance(v,str) and v.strip():out.append(v.strip())
+                              elif isinstance(v,dict):out.extend(str(v[z]) for z in ('name','title','shortName','licenseName','slug') if isinstance(v.get(z),str))
+                              elif isinstance(v,list):
+                                  for q in v:
+                                      if isinstance(q,str):out.append(q)
+                                      elif isinstance(q,dict):out.extend(str(q[z]) for z in ('name','title','shortName','licenseName','slug') if isinstance(q.get(z),str))
+                          elif isinstance(v,(dict,list)):out.extend(license_values(v))
+                  elif isinstance(obj,list):
+                      for v in obj:out.extend(license_values(v))
+                  return list(dict.fromkeys(out))
               blockers=[]
               for ds in md['dataset_sources']:
                   d=root/'lic'/ds.replace('/','_');d.mkdir(parents=True)
@@ -86,7 +101,11 @@ jobs:
                   if p.returncode or len(files)!=1:
                       blockers.append(ds);continue
                   dm=json.loads(files[0].read_text())
-                  licenses=[x.get('name','') for x in dm.get('licenses',[]) if isinstance(x,dict)]
+                  licenses=license_values(dm)
+                  if not licenses:
+                      try:licenses=license_values(json.loads(api.dataset_view(ds).to_json()))
+                      except Exception as e:log('DATASET_VIEW_ERROR',{'ref':ds,'type':type(e).__name__})
+                  if not licenses:log('DATASET_META_KEYS',{'ref':ds,'keys':list(dm)})
                   log('DATASET_LICENSE',{'ref':ds,'licenses':licenses})
                   if not licenses or not all(acceptable(x) for x in licenses):blockers.append(ds)
               groups={}
@@ -100,7 +119,15 @@ jobs:
                       aa=instances.get('modelInstances') or instances.get('instances') or []
                       for parts in partslist:
                           matches=[a for a in aa if str(a.get('slug',a.get('instanceSlug',''))).lower()==parts[3].lower() or str(a.get('ref','')).lower().rstrip('/')=='/'.join(parts[:4]).lower()]
-                          lic=(matches[0].get('licenseName') if len(matches)==1 else None) or m.get('licenseName') or m.get('license')
+                          lics=license_values(matches[0]) if len(matches)==1 else []
+                          if not lics:lics=license_values(m)
+                          if not lics:
+                              try:
+                                  vv=json.loads(api.model_instance_versions_list('/'.join(parts[:4]).lower(),page_size=30).to_json())
+                                  lics=license_values(vv)
+                              except Exception:pass
+                          lic=next((v for v in lics if acceptable(v)),None)
+                          if not lic:log('MODEL_META_KEYS',{'ref':model,'keys':list(m),'instance_keys':list(aa[0]) if aa else []})
                           log('MODEL_LICENSE',{'ref':'/'.join(parts),'license':lic})
                           if not acceptable(lic):blockers.append('/'.join(parts))
                   except Exception as e:
@@ -114,7 +141,8 @@ jobs:
                       author,slug=kr.split('/')
                       resp=s.post('https://www.kaggle.com/api/i/kernels.LegacyKernelsService/GetKernelViewModel',json={'authorUserName':author,'kernelSlug':slug,'tab':'output'},headers=hdr);resp.raise_for_status()
                       kv=resp.json();kernel=kv.get('kernel') or {}
-                      lic=kernel.get('licenseName') or kv.get('licenseName') or kernel.get('license') or kv.get('license')
+                      lic=next((v for v in license_values(kv) if acceptable(v)),None)
+                      if not lic:log('KERNEL_META_KEYS',{'ref':kr,'keys':list(kv),'kernel_keys':list(kernel)})
                       log('KERNEL_LICENSE',{'ref':kr,'license':lic})
                       if not acceptable(lic):blockers.append(kr)
               log('LICENSE_BLOCKERS',blockers)
