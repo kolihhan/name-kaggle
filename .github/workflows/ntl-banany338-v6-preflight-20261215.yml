@@ -1,0 +1,64 @@
+name: NTL Banany338 V6 source and quota preflight
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-banany338-v6-preflight-20261215.yml]
+permissions: {contents: read}
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+      - name: Read-only exact source, quota, ledger and dependency checks
+        run: |
+          python - <<'PY'
+          import os, subprocess, json, csv, io, datetime, hashlib, tempfile, re
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import httpx
+          from kaggle.api.kaggle_api_extended import KaggleApi
+          ref='banany338/name-that-llm-0-738-small-experiments-explained'
+          comp='name-that-llm'
+          def call(*args):
+              return subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=150,check=True).stdout
+          def log(k,v): print(k+'='+json.dumps(v,default=str),flush=True)
+          api=KaggleApi(); api.authenticate()
+          log('AVAILABLE_SUBMISSION_SLOTS',int(api.competition_get_submission_limits(comp).num_allowed_now))
+          log('QUOTA',json.loads(call('quota','--format','json')))
+          rows=list(csv.DictReader(io.StringIO(call('competitions','submissions',comp,'-v','-q'))))
+          log('RECENT_LEDGER',[{k:r.get(k) for k in ('ref','status','date','publicScore','description')} for r in rows[:12]])
+          token=os.environ['KAGGLE_API_TOKEN']
+          with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+token}) as s:
+              s.get('https://www.kaggle.com')
+              hdr={'Authorization':'Bearer '+token,'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+              def post(route,data):
+                  r=s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr);r.raise_for_status();return r.json()
+              author,slug=ref.split('/')
+              vm=post('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':author,'kernelSlug':slug,'tab':'output'})
+              log('BEST_AUTHOR_SCORE',vm.get('bestSubmissionScore'))
+              items=post('kernels.KernelsService/ListKernelVersions',{'kernelId':int(vm['kernel']['id']),'sortOption':'VERSION_ID','pageSize':200})['items']
+              match=[x for x in items if (x.get('version') or {}).get('versionNumber')==6 and (x.get('run') or {}).get('id')]
+              assert len(match)==1,'exact V6 unavailable'
+              nb=post('kernels.KernelsService/GetKernelSessionSource',{'kernelSessionId':int(match[0]['run']['id']),'includeOutputIfAvailable':False})
+              assert 'cells' in nb,'unexpected source response'
+              cells=[{'cell_type':c.get('cell_type'),'source':''.join(c.get('source',[]))} for c in nb['cells']]
+              log('PINNED_SOURCE',{'version':6,'version_id':match[0]['version'].get('id'),'sha256':hashlib.sha256(json.dumps(cells,sort_keys=True).encode()).hexdigest(),'cells':len(cells)})
+              for i,c in enumerate(cells):
+                  if c['cell_type']=='code':
+                      lines=c['source'].splitlines()
+                      hits=[{'line':n+1,'code':x[:200]} for n,x in enumerate(lines) if re.search(r'(?i)preview|submission[.]parquet|len\(.*\)\s*[<=>]|fit\(|train_final|license|/kaggle/input',x) and not re.search(r'(?i)token|secret|password|api_key|bearer',x)]
+                      log('PUBLIC_CODE_STATIC_CHECK',{'cell':i,'lines':len(lines),'hits':hits[:45]})
+          with tempfile.TemporaryDirectory() as tmp:
+              call('kernels','pull',ref,'-p',tmp,'-m')
+              md=json.loads((Path(tmp)/'kernel-metadata.json').read_text())
+              log('CURRENT_MOUNTS',{k:md.get(k) for k in ('competition_sources','dataset_sources','kernel_sources','model_sources','enable_gpu','enable_internet','machine_shape')})
+              for dep in md.get('dataset_sources',[]):
+                  p=subprocess.run(['kaggle','datasets','files',dep],capture_output=True,text=True,timeout=90)
+                  log('DATASET_LISTING',{'ref':dep,'accessible':p.returncode==0})
+          print('READ_ONLY_NO_GPU_NO_SUBMISSION',flush=True)
+          PY
