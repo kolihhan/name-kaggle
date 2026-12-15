@@ -14,16 +14,36 @@ jobs:
       - run: python -m pip install -q kaggle==2.2.5
       - run: |
           timeout 65s python -u - <<'PY'
-          import csv,io,subprocess,re
-          p=subprocess.run(['kaggle','competitions','submissions','name-that-llm','-v','-q'],capture_output=True,text=True,timeout=30)
-          assert p.returncode==0,'read_failed'
-          rows=list(csv.DictReader(io.StringIO(p.stdout)))
-          hits=[r for r in rows if str(r.get('ref','')).strip()=='59899802' and 'banany338-v6-direct-public-20261215' in str(r.get('description',''))]
-          assert len(hits)==1,'receipt_not_unambiguous'
-          r=hits[0]
-          state=str(r.get('status','')).rsplit('.',1)[-1].upper()
-          score=str(r.get('publicScore','')).strip()
-          print('exact_receipt=true ref=59899802')
-          print('official_state='+ (state if state in {'PENDING','RUNNING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED','QUEUED'} else 'UNKNOWN'))
-          print('official_public_ba='+ (score if re.fullmatch(r'(?:0(?:\.\d+)?|1(?:\.0+)?)',score) else 'UNSCORED'))
+          import contextlib
+          import io
+          import re
+
+          stage = "import"
+          try:
+              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  from kaggle.api.kaggle_api_extended import KaggleApi, ApiGetSubmissionRequest
+                  stage = "auth"
+                  api = KaggleApi()
+                  api.authenticate()
+                  stage = "single_receipt"
+                  req = ApiGetSubmissionRequest()
+                  req.ref = 59899802
+                  with api.build_kaggle_client() as client:
+                      row = client.competitions.competition_api_client.get_submission(req)
+                  stage = "verify_identity"
+                  if str(row.ref) != str(req.ref) or "banany338-v6-direct-public-20261215" not in str(row.description):
+                      raise ValueError()
+                  state = str(row.status).rsplit(".", 1)[-1].upper()
+                  score = str(row.public_score or "").strip()
+          except Exception as exc:
+              response = getattr(exc, "response", None)
+              code = getattr(response, "status_code", None)
+              safe_code = code if type(code) is int and 100 <= code <= 599 else "unavailable"
+              print(f"read_failed stage={stage} http_status={safe_code}")
+              raise SystemExit(2)
+          if state not in {"PENDING", "RUNNING", "COMPLETE", "COMPLETED", "ERROR", "FAILED", "CANCELLED", "CANCELED", "QUEUED"}:
+              state = "UNKNOWN"
+          print(f"exact_receipt=true ref=59899802")
+          print(f"official_state={state}")
+          print("official_public_score=" + (score if re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", score) else "UNSCORED"))
           PY
