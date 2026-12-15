@@ -1,0 +1,159 @@
+name: NTL Banany338 V6 private full path then gated official submission
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-banany338-v6-gated-20261215.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-official-20261215
+  cancel-in-progress: false
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+      - name: Source, public dependency rights, quota and duplicate gates; private run then submit only if valid
+        run: |
+          python -u - <<'PY'
+          import os, subprocess, json, csv, io, datetime, hashlib, tempfile, re, time
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import httpx
+          from kaggle.api.kaggle_api_extended import KaggleApi
+          ref='banany338/name-that-llm-0-738-small-experiments-explained'
+          own='kolihhan/ntl-banany338-v6-fullpath-20261215'
+          comp='name-that-llm'
+          marker='banany338-v6-fullpath-20261215'
+          digest='796b6b28e1a3b2047e3c659eb812809fdb92075b6cd11ae8fd351cc2dc110bf5'
+          api=KaggleApi();api.authenticate()
+          def call(*args,timeout=150):
+              return subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=timeout)
+          def get(*args):
+              p=call(*args)
+              assert p.returncode==0,'Kaggle command failed: '+args[0]+' '+args[1]
+              return p.stdout
+          def log(k,v):print(k+'='+json.dumps(v,default=str),flush=True)
+          def gate():
+              now=datetime.datetime.now(ZoneInfo('Asia/Kuala_Lumpur'))
+              assert now.date().isoformat()=='2026-12-15','STOP_DATE_CHANGED'
+              rows=list(csv.DictReader(io.StringIO(get('competitions','submissions',comp,'-v','-q'))))
+              assert rows and 'date' in rows[0] and 'description' in rows[0],'STOP_UNVERIFIABLE_LEDGER'
+              for r in rows:
+                  assert marker not in str(r),'STOP_DUPLICATE_ATTEMPT'
+                  when=datetime.datetime.fromisoformat(r['date'].replace('Z','+00:00'))
+                  if when.tzinfo is None:when=when.replace(tzinfo=datetime.timezone.utc)
+                  assert when.astimezone(ZoneInfo('Asia/Kuala_Lumpur')).date()!=now.date(),'STOP_DAILY_SUBMISSION_ALREADY_USED'
+              slots=int(api.competition_get_submission_limits(comp).num_allowed_now)
+              assert slots>=1,'STOP_NO_SLOTS'
+              log('SUBMISSION_SLOTS',slots)
+          gate()
+          q=[x for x in json.loads(get('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(q)==1,'STOP_GPU_UNKNOWN'
+          remaining=float(str(q[0]['remaining']).rstrip('h'));total=float(str(q[0]['total']).rstrip('h'))
+          assert remaining>=5 and total==30,'STOP_FREE_QUOTA_NOT_CONFIRMED'
+          log('FREE_GPU_HOURS',remaining)
+          p=call('kernels','status',own)
+          assert p.returncode!=0 and 'KernelWorkerStatus.' not in p.stdout+p.stderr,'STOP_EXISTING_OR_UNCLEAR_PRIVATE_RUN'
+          assert re.search(r'(?i)404|not found|does not exist',p.stdout+p.stderr),'STOP_PRIVATE_RUN_LOOKUP_AMBIGUOUS'
+          with tempfile.TemporaryDirectory() as tmp:
+              root=Path(tmp)
+              get('kernels','pull',ref,'-p',tmp,'-m')
+              mp=root/'kernel-metadata.json'
+              md=json.loads(mp.read_text())
+              nbs=list(root.glob('*.ipynb'));assert len(nbs)==1
+              nb=json.loads(nbs[0].read_text())
+              cells=[{'cell_type':c.get('cell_type'),'source':''.join(c.get('source',[]))} for c in nb['cells']]
+              assert hashlib.sha256(json.dumps(cells,sort_keys=True).encode()).hexdigest()==digest,'STOP_SOURCE_DRIFT'
+              assert md.get('competition_sources')==[comp] and not md.get('enable_internet'),'STOP_WRONG_COMPETITION_OR_NETWORK'
+              # Versioned public mounted assets only; no rehosting or copying weights/data into GitHub.
+              assert len(md.get('dataset_sources',[]))==13 and len(md.get('model_sources',[]))==20 and len(md.get('kernel_sources',[]))==1,'STOP_MOUNT_CONTRACT_DRIFT'
+              # Require explicit licenses on datasets and models; no unknown or restricted licenses.
+              def acceptable(v):
+                  s=str(v).lower()
+                  return any(x in s for x in ('apache','cc0','cc-by','cc by','mit','bsd','open data commons','llama 3','llama3','qwen','mozilla','gpl')) and not any(x in s for x in ('non-commercial','noncommercial','cc-by-nc','cc by-nc','cc-by-nd','cc by-nd','unknown','proprietary'))
+              blockers=[]
+              for ds in md['dataset_sources']:
+                  d=root/'lic'/ds.replace('/','_');d.mkdir(parents=True)
+                  p=call('datasets','metadata',ds,'-p',str(d))
+                  files=list(d.glob('*.json'))
+                  if p.returncode or len(files)!=1:
+                      blockers.append(ds);continue
+                  dm=json.loads(files[0].read_text())
+                  licenses=[x.get('name','') for x in dm.get('licenses',[]) if isinstance(x,dict)]
+                  log('DATASET_LICENSE',{'ref':ds,'licenses':licenses})
+                  if not licenses or not all(acceptable(x) for x in licenses):blockers.append(ds)
+              groups={}
+              for mr in md['model_sources']:
+                  parts=mr.split('/');assert len(parts)==5
+                  groups.setdefault('/'.join(parts[:2]),[]).append(parts)
+              for model,partslist in groups.items():
+                  try:
+                      m=json.loads(api.model_get(model).to_json())
+                      instances=json.loads(api.model_instances_list(model,page_size=100).to_json())
+                      aa=instances.get('modelInstances') or instances.get('instances') or []
+                      for parts in partslist:
+                          matches=[a for a in aa if str(a.get('slug',a.get('instanceSlug',''))).lower()==parts[3].lower() or str(a.get('ref','')).lower().rstrip('/')=='/'.join(parts[:4]).lower()]
+                          lic=(matches[0].get('licenseName') if len(matches)==1 else None) or m.get('licenseName') or m.get('license')
+                          log('MODEL_LICENSE',{'ref':'/'.join(parts),'license':lic})
+                          if not acceptable(lic):blockers.append('/'.join(parts))
+                  except Exception as e:
+                      log('MODEL_METADATA_ERROR',{'ref':model,'type':type(e).__name__});blockers.append(model)
+              # Retrieve upstream notebook's public license from the authoritative view, without executing on CI.
+              token=os.environ['KAGGLE_API_TOKEN']
+              with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+token}) as s:
+                  s.get('https://www.kaggle.com')
+                  hdr={'Authorization':'Bearer '+token,'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+                  for kr in md['kernel_sources']:
+                      author,slug=kr.split('/')
+                      resp=s.post('https://www.kaggle.com/api/i/kernels.LegacyKernelsService/GetKernelViewModel',json={'authorUserName':author,'kernelSlug':slug,'tab':'output'},headers=hdr);resp.raise_for_status()
+                      kv=resp.json();kernel=kv.get('kernel') or {}
+                      lic=kernel.get('licenseName') or kv.get('licenseName') or kernel.get('license') or kv.get('license')
+                      log('KERNEL_LICENSE',{'ref':kr,'license':lic})
+                      if not acceptable(lic):blockers.append(kr)
+              log('LICENSE_BLOCKERS',blockers)
+              assert not blockers,'STOP_UNVERIFIED_MOUNT_LICENSE_OR_TERMS'
+              source=''.join(nb['cells'][1]['source'])
+              old='FAST_COMMIT = is_public_preview(TEST_CSV)'
+              assert source.count(old)==1,'STOP_PREVIEW_SWITCH_DRIFT'
+              nb['cells'][1]['source']=source.replace(old,'FAST_COMMIT = False').splitlines(keepends=True)
+              for c in nb['cells']:
+                  if c.get('cell_type')=='code':c['outputs']=[];c['execution_count']=None
+              verify="import pandas as pd\n_v=pd.read_parquet(OUT)\n_ids=pd.read_csv(TEST_CSV,usecols=['id'])\nassert list(_v.columns)==['id','model'] and len(_v)==len(_ids) and _v.id.is_unique and set(_v.id)==set(_ids.id) and _v.model.isin(VALID_LABELS).all()\nprint('PRIVATE_REALPATH_OUTPUT_CONTRACT_OK',len(_v),flush=True)\n"
+              nb['cells'].append({'cell_type':'code','metadata':{},'execution_count':None,'outputs':[],'source':verify.splitlines(keepends=True)})
+              nbs[0].write_text(json.dumps(nb))
+              for k in ('id_no','docker_image','keywords'):md.pop(k,None)
+              md.update(id=own,title='NTL Banany338 V6 Fullpath Reproduction 20261215',is_private=True,enable_gpu=True,enable_internet=False,machine_shape='NvidiaTeslaT4',code_file=nbs[0].name)
+              mp.write_text(json.dumps(md))
+              # Only send notebook + metadata, never license temp files or token.
+              import shutil
+              shutil.rmtree(root/'lic')
+              gate()
+              p=call('kernels','push','-p',tmp,'--accelerator','NvidiaTeslaT4','--timeout','18000',timeout=180)
+              assert p.returncode==0,'STOP_PUSH_FAILED_OR_UNKNOWN_NO_RETRY'
+              log('PRIVATE_PUSHED',own)
+          start=time.monotonic()
+          for i in range(620):
+              p=call('kernels','status',own,timeout=60)
+              status=p.stdout+p.stderr
+              if 'KernelWorkerStatus.COMPLETE' in status:break
+              assert not re.search(r'KernelWorkerStatus\.(ERROR|FAILED|CANCELLED)',status),'STOP_PRIVATE_RUN_FAILED'
+              if i%10==0:log('PRIVATE_POLL',i)
+              time.sleep(30)
+          else:raise SystemExit('STOP_PRIVATE_RUN_PENDING_OR_TIMEOUT')
+          assert time.monotonic()-start<=18000,'STOP_RUNTIME_CAP'
+          # The appended validation cell is last; COMPLETE means it executed successfully.
+          log('PRIVATE_FULLPATH_COMPLETE',own)
+          gate()
+          p=call('competitions','submit',comp,'-k',own,'-v','1','-f','submission.parquet','-m','Attributed Banany338 V6 reproduction; preview disabled, verified private full path; '+marker,timeout=180)
+          log('SUBMIT_EXIT',p.returncode)
+          assert p.returncode==0,'STOP_SUBMIT_REJECTED_OR_UNKNOWN_DO_NOT_RETRY'
+          rows=list(csv.DictReader(io.StringIO(get('competitions','submissions',comp,'-v','-q'))))
+          matches=[{k:r.get(k) for k in ('ref','date','status','publicScore','description')} for r in rows if marker in str(r)]
+          log('OFFICIAL_RECEIPT',matches)
+          assert len(matches)==1,'STOP_RECEIPT_UNKNOWN_DO_NOT_RETRY'
+          PY
