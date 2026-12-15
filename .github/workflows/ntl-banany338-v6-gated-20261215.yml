@@ -59,7 +59,9 @@ jobs:
           log('FREE_GPU_HOURS',remaining)
           p=call('kernels','status',own)
           assert p.returncode!=0 and 'KernelWorkerStatus.' not in p.stdout+p.stderr,'STOP_EXISTING_OR_UNCLEAR_PRIVATE_RUN'
-          assert re.search(r'(?i)404|not found|does not exist',p.stdout+p.stderr),'STOP_PRIVATE_RUN_LOOKUP_AMBIGUOUS'
+          inventory=get('kernels','list','--user','kolihhan','-s',marker,'-v')
+          assert own not in inventory,'STOP_PRIVATE_RUN_ALREADY_EXISTS'
+          log('PRIVATE_SEARCH_NO_MATCH',True)
           with tempfile.TemporaryDirectory() as tmp:
               root=Path(tmp)
               get('kernels','pull',ref,'-p',tmp,'-m')
