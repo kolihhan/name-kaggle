@@ -1,5 +1,8 @@
 # NTL current status
 
+## 2026-12-16 02:00 MYT — no-run alternative screened
+- [jerrythomas public stack, evaluation protocol](https://github.com/jerrythomas/name-that-llm#evaluation-protocol-read-this-first): the author reports grouped TRAIN BA .425 → .467 with hard one-author-per-prompt assignment. This uses a complete-block premise that the [official metric/data description](https://www.kaggle.com/competitions/name-that-llm/overview/description) does not guarantee for the test population; no matched evidence versus the competitive candidate. Stop here; do not transfer the hard assignment or spend compute. No experiment or submission. Exact receipt #59899802 remains unknown while authenticated readback is blocked.
+
 ## 2026-12-16 00:17 MYT — exact official score readback blocked before receipt
 - [Read-only Actions run #49587236224](https://github.com/kolihhan/name-kaggle/actions/runs/49587236224/job/152694426380) uses the official Kaggle SDK single-receipt lookup for `59899802`, replacing CLI list/CSV. The SDK exited at authentication before querying the receipt (`stage=auth sdk_exit=true`). Official current scoring state and score are unknown; this does not indicate submission failure. Existing accepted receipt remains authoritative. No resubmission, paid compute, or new private run.
 - Stop rerunning unchanged. Owner action: restore the authorized Kaggle credential through this repo's Actions secret interface, not in chat or source. After restoration, rerun only the exact-ID readback workflow, never the submission workflow. This log does not distinguish missing, expired, or otherwise rejected authentication.
