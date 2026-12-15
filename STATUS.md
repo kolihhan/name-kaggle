@@ -1,4 +1,9 @@
 # NTL current status
+
+## 2026-12-16 00:17 MYT — exact official score readback blocked before receipt
+- [Read-only Actions run #49587236224](https://github.com/kolihhan/name-kaggle/actions/runs/49587236224/job/152694426380) uses the official Kaggle SDK single-receipt lookup for `59899802`, replacing CLI list/CSV. The SDK exited at authentication before querying the receipt (`stage=auth sdk_exit=true`). Official current scoring state and score are unknown; this does not indicate submission failure. Existing accepted receipt remains authoritative. No resubmission, paid compute, or new private run.
+- Stop rerunning unchanged. Owner action: restore the authorized Kaggle credential through this repo's Actions secret interface, not in chat or source. After restoration, rerun only the exact-ID readback workflow, never the submission workflow. This log does not distinguish missing, expired, or otherwise rejected authentication.
+
 Updated 2026-12-15 11:30 MYT.
 
 - Official scoring pending: owner-requested, attributed Banany338 public V6 reproduction `59899802`. [11:30 authenticated readback](https://github.com/kolihhan/name-kaggle/actions/runs/49455539154/job/152239489062) confirms PENDING, no public score yet. Today's submission already used; do not duplicate.
