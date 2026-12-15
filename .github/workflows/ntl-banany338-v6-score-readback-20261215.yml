@@ -34,7 +34,10 @@ jobs:
                   if str(row.ref) != str(req.ref) or "banany338-v6-direct-public-20261215" not in str(row.description):
                       raise ValueError()
                   state = str(row.status).rsplit(".", 1)[-1].upper()
-                  score = str(row.public_score or "").strip()
+                  score = "" if row.public_score is None or state not in {"COMPLETE", "COMPLETED"} else str(row.public_score).strip()
+          except SystemExit:
+              print(f"read_failed stage={stage} sdk_exit=true")
+              raise SystemExit(2)
           except Exception as exc:
               response = getattr(exc, "response", None)
               code = getattr(response, "status_code", None)
