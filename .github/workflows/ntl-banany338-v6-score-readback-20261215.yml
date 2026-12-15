@@ -1,0 +1,29 @@
+name: NTL read official submission 59899802 only
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-banany338-v6-score-readback-20261215.yml]
+permissions: {}
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - run: python -m pip install -q kaggle==2.2.5
+      - run: |
+          timeout 65s python -u - <<'PY'
+          import csv,io,subprocess,re
+          p=subprocess.run(['kaggle','competitions','submissions','name-that-llm','-v','-q'],capture_output=True,text=True,timeout=30)
+          assert p.returncode==0,'read_failed'
+          rows=list(csv.DictReader(io.StringIO(p.stdout)))
+          hits=[r for r in rows if str(r.get('ref','')).strip()=='59899802' and 'banany338-v6-direct-public-20261215' in str(r.get('description',''))]
+          assert len(hits)==1,'receipt_not_unambiguous'
+          r=hits[0]
+          state=str(r.get('status','')).rsplit('.',1)[-1].upper()
+          score=str(r.get('publicScore','')).strip()
+          print('exact_receipt=true ref=59899802')
+          print('official_state='+ (state if state in {'PENDING','RUNNING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED','QUEUED'} else 'UNKNOWN'))
+          print('official_public_ba='+ (score if re.fullmatch(r'(?:0(?:\.\d+)?|1(?:\.0+)?)',score) else 'UNSCORED'))
+          PY
