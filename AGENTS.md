@@ -66,3 +66,5 @@ Before saying work is complete, inspect the resulting repo state and run the rel
 | Spent or mismatched benchmarks used to promote a new candidate | `require_promotion` requires pinned full-18 same-row baseline, independent verified source, paired CI, measured runtime and the active RCMA +.02 gate |
 
 For new RCMA candidate decisions call the shared gate, not another handwritten verdict. The gate validates declared evidence shape, not the truth of attestations; cite actual run artifacts. Regression checks are in `tests/test_ntl_evidence_gate.py`. This is not yet a required branch protection check or a wrapper on existing Kaggle launchers; do not claim all submission paths are mechanically blocked. Other lanes retain their own frozen predeclared thresholds.
+
+执行入口：[CONTEXT.md](CONTEXT.md)（本轮输入、产物与验收；不取代原有规则）。
