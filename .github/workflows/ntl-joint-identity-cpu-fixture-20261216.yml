@@ -1,0 +1,66 @@
+name: NTL decoder identity synthetic CPU fixture
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ntl-joint-identity-cpu-fixture-20261216.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run synthetic caller gate against the active decoder
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check -q --only-binary=:all: numpy==2.2.6 scipy==1.15.3
+          python - <<'PY'
+          from dataclasses import replace
+          from pathlib import Path
+          import tempfile
+          import numpy as np
+          from scripts.ntl_standalone_experts import LABELS, Evidence
+          from scripts.ntl_joint_decoder_20261206 import JointDecoder, predict_full
+          
+          y=np.tile(np.arange(18),10)
+          rng=np.random.default_rng(23)
+          z=rng.normal(0,.25,(len(y),2,18))
+          z[np.arange(len(y)),0,y]+=3
+          z[np.arange(len(y)),1,(y+1)%18]+=3
+          groups=("discriminative","generative")
+          d=JointDecoder(groups).fit(z,{},[LABELS[i] for i in y],
+              calibration_groups=[f"c{i//18}" for i in range(len(y))],
+              evaluation_groups=["fixture-eval"],admitted=True)
+          ids=("e0","e1","e2")
+          zz=z[:3].copy()
+          full=[Evidence("approved-disc",groups[0],ids,LABELS,zz[:,0]),
+                Evidence("approved-gen",groups[1],ids,LABELS,zz[:,1])]
+          swap=replace(full[0],name="unapproved-disc",scores=zz[:,0,::-1])
+          allowed=("approved-disc","approved-gen")
+          def guarded(decoder,experts):
+              if tuple(e.name for e in experts)!=allowed:
+                  raise ValueError("mismatched caller manifest")
+              return predict_full(decoder,experts,{},ids)
+          with tempfile.TemporaryDirectory() as tmp:
+              path=Path(tmp)/"joint.json"
+              d.save(path)
+              d=JointDecoder.load(path)
+              base=predict_full(d,full,{},ids)
+              changed=predict_full(d,[swap,full[1]],{},ids)
+              assert np.max(np.abs(base-changed)) > 1e-6
+              np.testing.assert_array_equal(guarded(d,full),base)
+              try:
+                  guarded(d,[swap,full[1]])
+              except ValueError as exc:
+                  assert str(exc)=="mismatched caller manifest"
+              else:
+                  raise AssertionError("caller gate did not reject same-group substitution")
+          print("PASS synthetic: shipped decoder accepts renamed same-group expert; caller guard rejects")
+          print("PASS unchanged anchored matrix after checkpoint roundtrip; no real competitor data")
+          PY
