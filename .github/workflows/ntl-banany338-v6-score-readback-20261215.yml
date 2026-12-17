@@ -40,10 +40,10 @@ jobs:
           stage = "import"
           try:
               with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                  from kaggle.api.kaggle_api_extended import KaggleApi, ApiGetSubmissionRequest
-                  stage = "auth"
-                  api = KaggleApi()
-                  api.authenticate()
+                  # v2.2.5 authenticates the package singleton on import.
+                  # Do not create a second instance after token consumption.
+                  from kaggle import api
+                  from kaggle.api.kaggle_api_extended import ApiGetSubmissionRequest
                   stage = "single_receipt"
                   req = ApiGetSubmissionRequest()
                   req.ref = 59899802
