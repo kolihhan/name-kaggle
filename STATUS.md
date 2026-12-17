@@ -1,5 +1,11 @@
 # NTL current status
 
+## 2026-12-18 00:22 MYT — verified original official public score
+
+- **NTL 0.738 public (COMPLETE), original submission #59899802**: Banany338 original V6 reproduction; .730 Pablodiegoo V29 remains a separate historical reference. [Exact-receipt read-only Actions job, attempt 2](https://github.com/kolihhan/name-kaggle/actions/runs/49974967025/job/154468525085). The user rotated the repository credential; the existing score-only job was retried once and the original receipt read cleanly. The prior HTTP 401 is historical and resolved for this endpoint. No GPU, notebook launch or new submission; private score not checked. This is a score readback, not a new experiment or paired improvement.
+- Continue independent work from the existing queue; no more score retries for this completed receipt and no resubmission of the same version.
+
+
 ## 2026-12-17 MYT — one-time readback diagnostic and validation inputs
 - [Read-only Actions diagnostic](https://github.com/kolihhan/name-kaggle/actions/runs/49974481603/job/154040443951) executed once. `KAGGLE_API_TOKEN.nonempty=true`, no local credential file reported, and the workflow maps env `KAGGLE_API_TOKEN` to same-named Actions secret. SDK 2.2.5 exited in authentication before querying original receipt `59899802`; no HTTP status, so wrong/revoked token versus client/auth behavior remains unresolved. Current official score unknown. No submit or GPU. Do not repeat the diagnostic or submission.
 - **Follow-up using the existing repository credential:** [Actions #49974967025](https://github.com/kolihhan/name-kaggle/actions/runs/49974967025/job/154042031826) reused the SDK singleton (2.2.5 performs authentication on import), without repeating the diagnostic or calling `authenticate()` twice. The exact read of original receipt `59899802` now reached `single_receipt` and returned HTTP 401. No score read; token present does not establish acceptance, and the response does not distinguish expiry, scope or account binding. No unchanged retry, no resubmission. Existing credential stays unchanged.
