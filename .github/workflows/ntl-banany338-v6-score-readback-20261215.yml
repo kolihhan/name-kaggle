@@ -11,6 +11,25 @@ jobs:
     env:
       KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
     steps:
+      - name: One-time Kaggle credential presence (metadata only)
+        if: github.event_name == 'push' && github.event.head_commit.message == 'Run one-time read-only Kaggle authentication diagnostic 2026-12-17' && github.run_attempt == 1
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          names = sorted(key for key in os.environ if re.fullmatch(r"KAGGLE_[A-Za-z0-9_]*", key))
+          if not names:
+              print("KAGGLE_variable_names_present=false")
+          for key in names:
+              print(f"{key}.nonempty={str(bool(os.environ.get(key))).lower()}")
+          home = Path.home() / ".kaggle"
+          exists = any((home / name).is_file() for name in ("kaggle.json", "access_token", "kaggle_token"))
+          print(f"home_kaggle_credential_file_exists={str(exists).lower()}")
+          print("workflow_secret_mapping=KAGGLE_API_TOKEN -> KAGGLE_API_TOKEN")
+          PY
       - run: python -m pip install -q kaggle==2.2.5
       - run: |
           timeout 65s python -u - <<'PY'
