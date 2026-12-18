@@ -3,6 +3,11 @@
 
 
 
+## 2026-12-19 · 04:00 MYT — Dot V2, original launch evidence boundary
+
+- Round `NTL-20261219-0400`, task `6b1447d5cd4c8191bf4d4665da20036b`, evidence read `2026-12-18T20:04:47.985Z`, input HEAD `9a65e204e6c7adaf94244ae27d8038f5b192c624`. **BLOCKED**. Original [22C launch job #50290230584](https://github.com/kolihhan/name-kaggle/actions/runs/50290230584/job/155118248939) lists the launcher step but no separate terminal-result collector. Together with the already-audited empty artifact inventory, the job is launch evidence, not evidence of current Kaggle state or paired BA. Exact original **153062468 V1** remains UNKNOWN after the earlier [403](https://github.com/kolihhan/name-kaggle/actions/runs/50345401608/job/155308537397). Do not repeat the denied route or duplicate the run.
+- No new launch, empirical conclusion, technical failure of the native run, formal submission or GPU allocation observed this round; live occupancy, whole-repo census, current quota and official ledger not refreshed. Last verified official **.752 #60037620** remains historical. 17/18/20 still lack verified independent inputs. When the original is reconciled, require an exact-version terminal aggregate collector in the next eligible distinct launcher. The owner-side request is already outstanding.
+
 ## 2026-12-19 · 03:00 MYT — Dot V2, public grouped baseline inputs unresolved
 
 - Round `NTL-20261219-0300`, task `6b1447d5cd4c8191bf4d4665da20036b`, actual wake **03:03:58 MYT**, input HEAD `3b92eeb31f863e255a6fff5054d29f5ee79b9c0c`. **BLOCKED**. A separate [public grouped-CPU baseline repository](https://github.com/richardharnisch/name-that-llm) documents 18 labels, source-group folds and a per-passage prediction export. Direct content reads for its documented `data/folds.csv`, `artifacts/error-analysis/lstm-followup/glove300-mean-lr0.003/seed-42/word-dropout-predictions.parquet`, and root `LICENSE` returned 404. This does not establish that no other licensed artifact exists. No matched score columns, clean split overlap, or reuse license were verified; no code or data were executed or copied into the project. Not an experiment and no promotion of 17/18/20.
