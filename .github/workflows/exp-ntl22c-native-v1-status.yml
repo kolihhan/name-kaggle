@@ -1,0 +1,45 @@
+name: NTL-22C direct original V1 receipt
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl22c-native-v1-status.yml]
+permissions:
+  actions: read
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whole-repository in-flight Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for state in queued in_progress; do
+            active=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id' | grep -vx "$GITHUB_RUN_ID" || true)
+            printf '%s_other_count=%s\n' "$state" "$(printf '%s' "$active" | grep -c . || true)"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read the existing expected slug at exact V1, without catalog or write
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          ref='kolihhan/ntl-exp22c-grouped-train-charwb-20261218'
+          print('observed_at='+datetime.now(timezone.utc).isoformat())
+          print('rules_head=5d6ca7658b24ee4f12079b8c45a346f0f4067199')
+          print('direct_version_lookup ref='+ref+' expected_kernel_id=153062468 version=v1')
+          req=ApiGetKernelSessionStatusRequest()
+          req.user_name, req.kernel_slug, req.version_label=ref.split('/')[0],ref.split('/')[1],'v1'
+          with api.build_kaggle_client() as k:
+              svc=k.kernels.kernels_api_client
+              try:
+                  state=svc.get_kernel_session_status(req).status.name
+              except Exception as exc:
+                  print('status_read_failed='+type(exc).__name__+' http='+str(getattr(getattr(exc,'response',None),'status_code',None)))
+                  raise SystemExit(2)
+              print('exact_native_state='+state,flush=True)
+          PY
