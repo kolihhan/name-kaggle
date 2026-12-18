@@ -1,0 +1,147 @@
+name: NTL-15 paired fixed-confidence standalone router
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl15-confidence-router-cpu-20261218-guardv2.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify private free CPU and start once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiSaveKernelRequest, ApiGetKernelRequest, ApiGetKernelSessionStatusRequest, KernelExecutionType
+          )
+          slug='ntl-exp15-confidence-router-cpu-20261218'
+          target='kolihhan/'+slug
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              refs.update(normalize(x) for x in response.kernels or [])
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          assert target not in refs and not api.kernels_list(mine=True,search=slug,page_size=30), 'prior_kernel_no_restart'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              pending=[(ref,s) for ref,s in pool.map(state,sorted(refs)) if s not in terminal]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+json.dumps(pending),flush=True)
+          assert not pending,'same_competition_kernel_inflight_or_unknown'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          print('prelaunch_gpu_quota_time='+datetime.now(timezone.utc).isoformat()+' quota='+json.dumps({'used_min':q.time_used.total_seconds()/60,'quota_min':q.total_time_allowed.total_seconds()/60,'paid_scaling':False}),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          found=[r for r in ledger if r.get('ref')=='60037620']
+          assert len(found)==1,'daily_official_ledger_receipt_unknown'
+          print('existing_official_60037620_status='+str(found[0].get('status'))+' public='+str(found[0].get('publicScore')),flush=True)
+          code="import csv, hashlib, json, zipfile, os\nfrom pathlib import Path\nimport numpy as np\nassert not os.environ.get(\"KAGGLE_IS_COMPETITION_RERUN\"), \"private_diagnostic_only\"\nroot = Path(\"/kaggle/input\")\ndigest = {\"q14_seth\": \"1cc80ed142ef36c78bf57d6ce6cb8ffb3088df60a9995c0875ba3d194b13c526\",\n          \"q25_v5e2\":\"06f6db684f7ac5be365e9e97ef5b381e819736d9ab5cea65e8ae85b50d3df27e\"}\ndef one(paths, reason):\n    items=list(paths)\n    assert len(items)==1, reason + \"_count_\" + str(len(items))\n    return items[0]\ndef norm(x):\n    return x.decode(\"utf-8\") if isinstance(x,bytes) else str(x)\ndef load_arm(name):\n    asset=one(root.rglob(f\"oof__{name}__stage1_on_train.npz\"),\"arm_\"+name)\n    assert asset.stat().st_size <= 1_000_000 and hashlib.sha256(asset.read_bytes()).hexdigest()==digest[name], \"input_hash_mismatch\"\n    with zipfile.ZipFile(asset) as z:\n        assert all(z.getinfo(x+\".npy\").file_size <= 1_000_000 for x in (\"ids\",\"labels\",\"lp\"))\n    with np.load(asset,allow_pickle=False) as z:\n        ids=[norm(i) for i in z[\"ids\"]]; labels=[norm(l) for l in z[\"labels\"]]\n        x=np.asarray(z[\"lp\"],dtype=np.float64)\n    assert len(ids)==len(set(ids))==2699 and len(labels)==len(set(labels))==18\n    assert x.shape==(2699,18) and np.isfinite(x).all(), \"score_shape_or_values\"\n    return ids,labels,x\ndef standardized(x):\n    sd=x.std(axis=1,keepdims=True)\n    assert (sd>0).all(), \"zero_variance_row\"\n    return (x-x.mean(axis=1,keepdims=True))/sd\ndef marker(stage, **data):\n    print(json.dumps(dict(stage=stage,**data),sort_keys=True),flush=True)\nmarker(\"asset_hash_check\")\nids,labels,A=load_arm(\"q14_seth\")\nids_b,labels_b,Q=load_arm(\"q25_v5e2\")\nassert ids==ids_b and labels==labels_b, \"rows_or_label_order\"\ntrain=one((p for p in (root/\"competitions/name-that-llm/train.csv\",root/\"name-that-llm/train.csv\") if p.is_file()),\"exact_official_train\")\nwith train.open(encoding=\"utf-8-sig\",newline=\"\") as f:\n    reader=csv.DictReader(f)\n    assert {\"id\",\"prompt_id\",\"model\"} <= set(reader.fieldnames or ()), \"unexpected_train_schema\"\n    rows={row[\"id\"]:(row[\"prompt_id\"],row[\"model\"]) for row in reader}\nassert set(rows)==set(ids) and set(y for _,y in rows.values())==set(labels), \"exact_truth_or_classes_not_equal\"\ngroups,group_index=np.unique([rows[i][0] for i in ids],return_inverse=True)\nassert len(groups)==150, \"unexpected_prompt_group_count\"\nidx={l:i for i,l in enumerate(labels)}\ny=np.array([idx[rows[i][1]] for i in ids])\np=A.argmax(axis=1)\nz=standardized(A)\ntop=np.sort(z,axis=1)[:,-2:]\nroute=(top[:,1]-top[:,0])<=0.25\nassert route.shape==p.shape\nq=np.where(route,Q.argmax(axis=1),p)\nassert np.array_equal(q[~route],p[~route])\nac=p==y; bc=q==y\ncnt=np.zeros((150,18),int); aa=cnt.copy(); bb=cnt.copy()\nfor i in range(len(y)):\n    j,k=group_index[i],y[i];cnt[j,k]+=1;aa[j,k]+=int(ac[i]);bb[j,k]+=int(bc[i])\nbase=float(np.mean(aa.sum(axis=0)/cnt.sum(axis=0)))\ncandidate=float(np.mean(bb.sum(axis=0)/cnt.sum(axis=0)))\nrng=np.random.default_rng(1215)\nsample=rng.integers(0,150,(2000,150))\nden=cnt[sample].sum(axis=1)\nci=np.quantile(((bb-aa)[sample].sum(axis=1)/den).mean(axis=1),[0.025,.975])\nresult=dict(stage=\"ntl15_confidence_route\",rows=2699,prompt_groups=150,classes=18,q14_ba=base,combined_ba=candidate,delta=candidate-base,ci95=[float(i) for i in ci],rescues=int((~ac&bc).sum()),regressions=int((ac&~bc).sum()),q14_vs_q25_disagreement=int((p!=Q.argmax(axis=1)).sum()),routed_rows=int(route.sum()),q25_changed_rows=int((p!=q).sum()),advance_signal=bool(candidate>base and ci[0]>0 and route.mean()>=.05),not_clean_oof=True,not_lb=True)\nassert result[\"q14_vs_q25_disagreement\"]==840, \"disagreement_mismatch\"\nmarker(**result)\nPath(\"/kaggle/working/paired-summary.json\").write_text(json.dumps(result,sort_keys=True)+\"\\n\")\n"
+          compile(code,'ntl15_train_only_cpu','exec')
+          request=ApiSaveKernelRequest()
+          request.slug=target
+          request.new_title='NTL Exp15 Fixed Confidence Router CPU 20261218'
+          request.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],
+             'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          request.language='python'; request.kernel_type='notebook'
+          request.enable_gpu=False; request.enable_tpu=False; request.enable_internet=False; request.is_private=True
+          request.session_timeout_seconds=240
+          request.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          request.competition_data_sources=['name-that-llm']
+          request.dataset_data_sources=['siddhantrajhans/name-that-llm-pipeline-code/1']
+          wire=json.loads(request.to_json())
+          assert wire.get('isPrivate') is True and not any(wire.get(k) for k in ('enableGpu','enableTpu','enableInternet','machineShape'))
+          print('one_write_begin cpu=true private=true offline=true duration_seconds=240',flush=True)
+          def select(cls):
+              r=cls()
+              r.user_name,r.kernel_slug,r.version_label='kolihhan',slug,'v1'
+              return r
+          with api.build_kaggle_client() as c:
+              k=c.kernels.kernels_api_client
+              try:
+                  result=k.save_kernel(request)
+              except Exception as e:
+                  print('write_uncertain_no_retry='+type(e).__name__,flush=True)
+                  raise SystemExit(2)
+              assert not result.error and not result.invalid_competition_sources, 'save_rejected_no_retry'
+              d=json.loads(result.to_json())
+              print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+              last=''
+              for _ in range(49):
+                  try:
+                      res=k.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest))
+                      s=str(json.loads(res.to_json()).get('status','')).lower()
+                      if s and s!=last: print('kernel_state='+s,flush=True); last=s
+                      if s in {'complete','completed','succeeded','success','error','failed','cancelled','canceled'}:
+                          break
+                  except Exception as e:
+                      print('status_read_error='+type(e).__name__,flush=True)
+                  time.sleep(12)
+              if last in {'complete','completed','succeeded','success','error','failed','cancelled','canceled'}:
+                  log=cli('kernels','logs',target)
+                  for line in log.splitlines():
+                      if '"stage": "ntl15_confidence_route"' in line:
+                          try:
+                              row,_=json.JSONDecoder().raw_decode(line[line.index('{'):])
+                              fields=('rows','prompt_groups','classes','q14_ba','combined_ba','delta','rescues','regressions','routed_rows','q25_changed_rows','q14_vs_q25_disagreement')
+                              if row.get('stage')=='ntl15_confidence_route' and all(type(row.get(f)) in (int,float) for f in fields) and len(row.get('ci95',[]))==2 and all(type(v) in (int,float) for v in row['ci95']):
+                                  print('paired_result='+json.dumps({k:row[k] for k in (*fields,'ci95','advance_signal','not_clean_oof','not_lb')},allow_nan=False))
+                          except (ValueError,AttributeError,KeyError):pass
+                  for marker in ('input_hash_mismatch','rows_or_label_order','exact_truth_or_classes_not_equal','paired_train_diagnostic','unexpected_train_schema','disagreement_mismatch','private_diagnostic_only'):
+                      if marker in log: print('ntl15_diagnostic='+marker)
+              else:
+                  print('terminal_not_confirmed_no_retry',flush=True)
+                  raise SystemExit(5)
+              assert last in {'complete','completed','succeeded','success'}, 'ntl15_not_complete'
+          PY
