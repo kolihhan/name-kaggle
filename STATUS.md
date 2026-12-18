@@ -1,5 +1,9 @@
 # NTL current status
 
+## 2026-12-18 · 11:00 MYT — NTL-15 prelaunch
+- [Preflight #50213789041](https://github.com/kolihhan/name-kaggle/actions/runs/50213789041/job/154864451495), 11:00:49 MYT: exact Paysis #60037620 **PENDING**, no score. Official slot consumed. GPU remaining **27.23 / 30 h**, next quota refresh **12/19 08:00 MYT** (Kaggle `refreshAt`); NTL-15 planned use **0 GPU minutes**, 4 min hard cap private offline CPU. Actual launcher repeats repo-wide active status and checks pay-to-scale is off.
+- Preflight Actions `queued` and `in_progress` census had no other run, only the preflight was shown in the full MYT created-day window. The owned-kernel lookup failed its completeness assertion before source pulls. No start in this workflow. Use paged authenticated owned-catalog guard, fail closed on unresolved states.
+
 ## 2026-12-18 · 10:00 MYT — owner-requested Paysis V1 direct reproduction
 
 - Owner explicitly selected direct public-notebook submission like Banany338, without a private rerun. Exact source [Paysis ntl-743-pub27lp20 V1](https://www.kaggle.com/code/paysis/ntl-743-pub27lp20?scriptVersionId=383651168), kernel version ID 248455349, source SHA-256 `9e31eb7203aeb8db23a85478027f2f2a253f9fea4407ecaee740a272d3c6b38a`. No changes to author code, model, inputs or predictions. Attributed external reproduction, not independent research.
