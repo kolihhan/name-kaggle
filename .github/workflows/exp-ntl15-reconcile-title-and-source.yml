@@ -1,4 +1,4 @@
-name: NTL evidence: reconcile native title and inspect public sources
+name: NTL superseded read-only canonical check
 on:
   push:
     branches: [main]
@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   readback:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
