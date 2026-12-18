@@ -2,6 +2,15 @@
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 CPU 队列。NTL-17/18/20 缺输入时列 BLOCKED，依次预检 22A/B/C，未验证不计 READY。 保留原排程与授权。
 
 
+
+## 2026-12-18 · 20:00 MYT scheduled — Dot V2 paired 22B result, 22C accepted
+
+- Round `NTL-20261218-2000`, task `6b1447d5cd4c8191bf4d4665da20036b`, live rules HEAD `544f08f4a2cd25ed236999371074045bf5643018`. [Actions #50290230584 / job 155118248939](https://github.com/kolihhan/name-kaggle/actions/runs/50290230584/job/155118248939), commit `6a6ffe75775063376c7ab08f77b94e89d4d27724`, run created at **19:56:30 MYT** for the 20:00 slot. No other repository Actions queued or in progress at precheck.
+- **22B #153053642 V1 COMPLETE, DONE/retired.** Version-bound 19:56:39 read verified the exact code and aggregate: linear TF baseline BA **0.31373850360427535**, only sublinear TF variant **0.3089187173750932**, delta **−0.004819786229182166** (−0.482 percentage points). 2,699 actual response texts, 150 prompt groups, 18 labels, five group-disjoint folds; TF-IDF fit within each fold. Stopped under prespecified delta ≤0. Approved export contains aggregate metrics only, so no verified error-sample breakdown; no independent validation or official gain.
+- **22C #153062468 V1 accepted at 19:56:49 MYT, RUNNING lane (current native state not yet read).** [Private kernel](https://www.kaggle.com/code/kolihhan/ntl-exp22c-grouped-train-charwb-20261218). Only analyzer changes: ordinary character 3–4 grams → word-bounded character 3–4 grams (char_wb), linear TF and case preservation unchanged. Hypothesis: removing cross-word fragments reduces topical noise. Same TRAIN control, grouped metric, stop on delta ≤0, missing/invalid data, convergence or 15-minute limit. Positive delta only supports another independent check. No official submission.
+- At 19:56:47 MYT, 50 owned competition kernels checked and none nonterminal before save. Kaggle free **26.39 / 30 h**, paid scaling off, quota reset **12/19 08:00 MYT**, 0 GPU allocated. Only today’s #60037620 (.752 COMPLETE) is in today’s official ledger; previous #59899802 (.738 COMPLETE) unchanged. No new submission, no new technical failure, no user action. Primary outcome **PRODUCTIVE**: one completed paired result and one accepted new experiment, counted separately. Next read exact 22C V1; do not repeat 22A/22B/22C. 17/18/20 stay BLOCKED unless admissible matched inputs appear.
+
+
 ## 2026-12-18 · 19:00 MYT — Dot V2 NTL-22B pre-registration
 
 - Input HEAD `1a71fc43f848cb550ebde808f0e7a23b48b79348`, script blob `a1900d567f9833731b101fd6506746e52fc6fbb2`. First reconcile 22A V1 original; only a confirmed terminal original and all-own in-flight/identity/budget checks permit a new start. No restart of 22A. 12/18 official slot used (#60037620); no submissions from this round.
