@@ -6,6 +6,8 @@
 - Planned capped private offline CPU ≤4 min, 0 GPU. Prelaunch Actions checks repository in-flight, Kaggle in-flight and free quota/reset and tracks #60037620 without writing any submissions. Once read back, update receipt and quota here.
 - After NTL-19: NTL-17 independent specialist gating, compare grouped BA on matched logits, stop on lower interval ≤0, 4 min CPU; NTL-18 one within-provider residual, stop if cross-provider regressions exceed rescues or grouped lower bound ≤0, 4 min CPU; NTL-20 one temperature after fixed family fusion, stop if BA declines or log loss does not improve, 5 min CPU. Each requires its stated input guard and an exact qualifying private version plus official BA for any score claim.
 
+- Launch receipt: [Actions #50244634792 / job 154965194258](https://github.com/kolihhan/name-kaggle/actions/runs/50244634792/job/154965194258), commit `6f23369f089589b1a271146c122d60758b1220c3`. Repository in-flight gate and pinned inputs passed. Kaggle custody/quota gate and launch are still in progress; no native kernel ID, current quota reading, or new score verified yet. Do not restart.
+
 ## 2026-12-18 · 14:05 MYT — NTL-16B resolves prompt lineage
 
 - [Actions #50237089881 / job 154940567716](https://github.com/kolihhan/name-kaggle/actions/runs/50237089881/job/154940567716), commit `f72e5dedb38af407f4ba036754d53dbb5acf2775`. Private offline CPU **kernel 152995833 V1**, `kolihhan/ntl-exp16b-train-id-join-cpu-20261218`, COMPLETE. Repo concurrency gate passed and 50 owned competition kernels had no nonterminal state before launch. 14:05 MYT GPU remaining **27.23/30h**, paid scaling off, resets 12/19 08:00 MYT, actual GPU 0. #60037620 still PENDING, slot used, no new submission.
