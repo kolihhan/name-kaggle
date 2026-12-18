@@ -2,6 +2,12 @@
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 CPU 队列。NTL-17/18/20 缺输入时列 BLOCKED，依次预检 22A/B/C，未验证不计 READY。 保留原排程与授权。
 
 
+## 2026-12-18 · 18:00 MYT — Dot V2 NTL-22A case-folding
+
+- Rules HEAD `c0ffd7815af539d1f185eac5e6075b9ecda9cceb`; script Git blob `a1900d567f9833731b101fd6506746e52fc6fbb2`. NTL-17/18/20 remain **BLOCKED** pending independent matched predictions or frozen admissible fusion; the prior STATUS recipe and main commit search show no exact 22A duplicate, subject to the live own-kernel gate.
+- **22A predeclared:** all else frozen (char 3–4-gram TF-IDF, LinearSVC, same five GroupKFold splits by prompt), toggle lowercasing only; test if it removes case noise or destroys author-style signal. Official TRAIN response `text` only, 2,699 rows / 150 prompt groups / 18 labels, fold-local fitting. Decision: reject on paired BA delta ≤0; otherwise retain only as a spent-TRAIN lead requiring independent evidence. Fail closed for missing lineage/schema, leakage, nonconvergence or >15 minutes. No claim of power on independent data (n=0). Expected 5–15 min, 0 GPU; exact quota/reset/paid and Actions/kernel census to be emitted by prewrite gate. No hidden/test input reads or formal submit.
+- Queue: 22A queued for preflight (not READY until checks pass); 22B sublinear TF and 22C char_wb await separate preflight and remain on same frozen baseline. Paysis V1 #60037620 is the only ID to reconcile for its submission, never re-send.
+
 ## 2026-12-18 · 17:00 MYT — public sources recovered; no model experiment launched
 
 - At 17:05 MYT, [read-only source admission #50262659786 / job 155024912582](https://github.com/kolihhan/name-kaggle/actions/runs/50262659786/job/155024912582), commit `c8a6ab376ec349e7af6f0d67c1530eee92ef15be`, passed whole-repository Actions queued/in_progress check and found **0 nonterminal out of 50 owned NTL kernels**. GPU balance **27.01/30 h**, paid scaling off, reset **12/19 08:00 MYT**. This workflow used no Kaggle kernel/GPU and made no submission. [First Actions #50262535172](https://github.com/kolihhan/name-kaggle/actions/runs/50262535172/job/155024485409) stopped on its overly strict receipt-status enum parser; corrected read-only pass above did not replay any Kaggle write.
