@@ -1,0 +1,107 @@
+name: NTL Paysis 743 exact-source preflight
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-paysis-743-preflight-20261218.yml]
+permissions: {contents: read}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+      - name: Read public source and authenticated quota without training or submission
+        run: |
+          python -u - <<'PY'
+          import csv,io,datetime,hashlib,json,os,re,subprocess,tempfile
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import httpx
+          import kaggle
+          api=kaggle.api
+          ref='paysis/ntl-743-pub27lp20'
+          comp='name-that-llm'
+          def log(k,v): print(k+'='+json.dumps(v,default=str),flush=True)
+          def call(*args,timeout=120):
+              return subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=timeout)
+          def get(*args):
+              p=call(*args)
+              assert p.returncode==0,'CLI_FAILED_'+args[0]+'_'+args[1]
+              return p.stdout
+          rows=list(csv.DictReader(io.StringIO(get('competitions','submissions',comp,'-v','-q'))))
+          assert rows and 'date' in rows[0] and 'description' in rows[0],'LEDGER_SCHEMA'
+          now=datetime.datetime.now(ZoneInfo('Asia/Kuala_Lumpur')).date()
+          def date(r):
+              d=datetime.datetime.fromisoformat(r['date'].replace('Z','+00:00'))
+              return (d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)).astimezone(ZoneInfo('Asia/Kuala_Lumpur')).date()
+          log('TODAY_SUBMISSIONS',[{k:r.get(k) for k in ('ref','status','date','publicScore','description')} for r in rows if date(r)==now])
+          log('PAYSIS_PRIOR_RECEIPTS',[{k:r.get(k) for k in ('ref','status','date','publicScore','description')} for r in rows if 'paysis' in str(r).lower()])
+          log('SUBMISSION_SLOTS',int(api.competition_get_submission_limits(comp).num_allowed_now))
+          log('QUOTA',json.loads(get('quota','--format','json')))
+          token=os.environ['KAGGLE_API_TOKEN']
+          with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+token}) as s:
+              s.get('https://www.kaggle.com')
+              hdr={'Authorization':'Bearer '+token,'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+              def post(route,data):
+                  resp=s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr)
+                  resp.raise_for_status()
+                  return resp.json()
+              def view(ref):
+                  a,b=ref.split('/')
+                  return post('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':a,'kernelSlug':b,'tab':'output'})
+              vm=view(ref)
+              k=vm['kernel']
+              version=int(vm['currentVersionNumber'])
+              items=post('kernels.KernelsService/ListKernelVersions',{'kernelId':int(k['id']),'sortOption':'VERSION_ID','pageSize':200})['items']
+              matches=[x for x in items if (x.get('version') or {}).get('versionNumber')==version and (x.get('run') or {}).get('id')]
+              assert len(matches)==1,'EXACT_SOURCE_UNAVAILABLE'
+              nb=post('kernels.KernelsService/GetKernelSessionSource',{'kernelSessionId':int(matches[0]['run']['id']),'includeOutputIfAvailable':False})
+              cells=[{'cell_type':c.get('cell_type'),'source':''.join(c.get('source',[]))} for c in nb['cells']]
+              digest=hashlib.sha256(json.dumps(cells,sort_keys=True).encode()).hexdigest()
+              log('PINNED_SOURCE',{'version':version,'version_id':matches[0]['version'].get('id'),'sha256':digest,'cells':len(cells),'author_score':vm.get('bestSubmissionScore'),'license':k.get('licenseName') or vm.get('licenseName') or vm.get('license'),'submission_output':'submission.parquet' in json.dumps(vm.get('outputFiles',[]))})
+              for i,c in enumerate(cells):
+                  lines=c['source'].splitlines()
+                  hits=[x[:300] for x in lines if re.search(r'(?i)credits|license|source|preview|submission[.]parquet|FAST_COMMIT|/kaggle/input|read_csv|read_parquet|write_parquet',x) and not re.search(r'(?i)token|secret|password|api_key|bearer',x)]
+                  if hits:log('SOURCE_CHECK',{'cell':i,'type':c['cell_type'],'hits':hits[:40]})
+              with tempfile.TemporaryDirectory() as tmp:
+                  get('kernels','pull',ref,'-p',tmp,'-m')
+                  root=Path(tmp)
+                  md=json.loads((root/'kernel-metadata.json').read_text())
+                  nbs=list(root.glob('*.ipynb'))
+                  assert len(nbs)==1
+                  pulled=json.loads(nbs[0].read_text())
+                  pc=[{'cell_type':c.get('cell_type'),'source':''.join(c.get('source',[]))} for c in pulled['cells']]
+                  assert hashlib.sha256(json.dumps(pc,sort_keys=True).encode()).hexdigest()==digest,'MUTABLE_SOURCE_DRIFT'
+                  log('MOUNTS',{key:md.get(key) for key in ('competition_sources','dataset_sources','kernel_sources','model_sources','enable_gpu','enable_internet','machine_shape')})
+                  for ds in md.get('dataset_sources',[]):
+                      d=root/'lic'/ds.replace('/','_');d.mkdir(parents=True)
+                      p=call('datasets','metadata',ds,'-p',str(d))
+                      files=list(d.glob('*.json'))
+                      lic=[x.get('name') for x in json.loads(files[0].read_text()).get('licenses',[]) if isinstance(x,dict)] if p.returncode==0 and len(files)==1 else []
+                      log('DATASET_LICENSE',{'ref':ds,'licenses':lic})
+                  for kr in md.get('kernel_sources',[]):
+                      try:
+                          v=view(kr); kk=v.get('kernel') or {}
+                          log('KERNEL_LICENSE',{'ref':kr,'license':kk.get('licenseName') or v.get('licenseName') or kk.get('license') or v.get('license')})
+                      except Exception as e: log('KERNEL_METADATA_ERROR',{'ref':kr,'type':type(e).__name__})
+                  groups={}
+                  for mr in md.get('model_sources',[]):
+                      parts=mr.split('/')
+                      groups.setdefault('/'.join(parts[:2]),[]).append(parts)
+                  for model,partslist in groups.items():
+                      try:
+                          m=json.loads(api.model_get(model).to_json())
+                          instances=json.loads(api.model_instances_list(model,page_size=100).to_json())
+                          aa=instances.get('modelInstances') or instances.get('instances') or []
+                          for parts in partslist:
+                              matches=[a for a in aa if len(parts)>3 and (str(a.get('slug',a.get('instanceSlug',''))).lower()==parts[3].lower() or str(a.get('ref','')).lower().rstrip('/')=='/'.join(parts[:4]).lower())]
+                              lic=(matches[0].get('licenseName') if len(matches)==1 else None) or m.get('licenseName') or m.get('license')
+                              log('MODEL_LICENSE',{'ref':'/'.join(parts),'license':lic})
+                      except Exception as e: log('MODEL_METADATA_ERROR',{'ref':model,'type':type(e).__name__})
+          log('PUBLIC_KERNEL_STATUS',get('kernels','status',ref).strip())
+          print('READ_ONLY_NO_GPU_NO_SUBMISSION')
+          PY
