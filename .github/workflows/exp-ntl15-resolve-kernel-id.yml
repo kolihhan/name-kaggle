@@ -1,0 +1,70 @@
+name: Resolve accepted NTL-15 kernel by its numeric receipt
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl15-resolve-kernel-id.yml]
+permissions:
+  contents: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Identify the accepted kernel in the owner catalog and read it
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import json, re, subprocess, tempfile
+          from pathlib import Path
+          from kaggle import api
+          found=set()
+          token=None
+          target_id='152965852'
+          seen=set()
+          for page in range(12):
+              r=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              for entry in r.kernels or []:
+                  d=json.loads(entry.to_json())
+                  id_match=any(str(d.get(k,''))==target_id for k in ('id','kernelId','scriptId'))
+                  raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',str(d.get('ref') or getattr(entry,'ref',''))).strip('/')
+                  title=str(d.get('title') or getattr(entry,'title',''))
+                  if (id_match or title=='NTL Exp15 Fixed Confidence Router CPU 20261218') and re.fullmatch(r'kolihhan/[a-z0-9_.-]+',raw,re.I):
+                      found.add((raw,id_match))
+              token=r.next_page_token
+              if not token: break
+              assert token not in seen
+              seen.add(token)
+          else: raise SystemExit('catalog_incomplete')
+          print('catalog_pages='+str(page+1)+' matches='+json.dumps(sorted(found)))
+          if len(found)!=1: raise SystemExit('canonical_ref_unconfirmed')
+          slug,id_match=next(iter(found))
+          def call(*a): return subprocess.run(['kaggle','kernels',*a],capture_output=True,text=True,timeout=40)
+          r=call('status',slug)
+          m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',r.stdout,re.I)
+          state=m.group(1).lower() if r.returncode==0 and m else 'unknown'
+          print('catalog_ref='+slug+' id_match='+str(id_match)+' state='+state)
+          if state in ('unknown','queued','running'): raise SystemExit(0)
+          with tempfile.TemporaryDirectory() as d:
+              r=call('output',slug,'-p',d)
+              print('run_output_exit='+str(r.returncode))
+              f=Path(d)/'paired-summary.json'
+              if f.is_file() and f.stat().st_size<5000:
+                  b=json.loads(f.read_text())
+                  keys=['rows','prompt_groups','classes','q14_ba','combined_ba','delta','rescues','regressions','q14_vs_q25_disagreement','routed_rows','q25_changed_rows','advance_signal','not_clean_oof','not_lb']
+                  assert all(type(b.get(k)) in (int,float,bool) for k in keys)
+                  v={k:b[k] for k in keys}
+                  if isinstance(b.get('ci95'),list) and len(b['ci95'])==2 and all(type(i) in (int,float) for i in b['ci95']):v['ci95']=b['ci95']
+                  print('paired_result='+json.dumps(v))
+              if state in ('error','failed'):
+                  q=call('logs',slug)
+                  known=['asset_hash_check','asset_hash_mismatch','exact_official_train_count_0','unexpected_train_schema','rows_or_label_order','exact_truth_or_classes_not_equal','ModuleNotFoundError','FileNotFoundError','Input directory not found','Exceeded time limit']
+                  print('failure_markers='+json.dumps([x for x in known if x in q.stdout]))
+          PY
