@@ -1,0 +1,80 @@
+name: NTL-16 public prompt robustness
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl16-public-prompt-robustness.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  public-panel:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Validate no overlap and free quota
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import csv, io, json, os, re, subprocess, tempfile
+          from pathlib import Path
+          from kaggle import api
+          def call(*args, timeout=35):
+              return subprocess.run(args,capture_output=True,text=True,timeout=timeout)
+          def result(r):
+              if not r.returncode: return 'ok'
+              m=re.search(r'\b(400|401|403|404|429|500|502|503)\b',r.stderr)
+              return ('http_'+m.group()) if m else ('exit_'+str(r.returncode))
+          for state in ('queued','in_progress'):
+              r=call('gh','api','--paginate',f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs?status={state}&per_page=100",'--jq','.workflow_runs[].id')
+              ids=[x for x in r.stdout.split() if x.isdigit() and x!=os.environ['GITHUB_RUN_ID']]
+              assert r.returncode==0 and not ids,'other_actions_active_or_unknown'
+          r=call('kaggle','kernels','status','kolihhan/ntl-exp15-fixed-confidence-router-cpu-20261218')
+          assert r.returncode==0 and re.search(r'\bcomplete(?:d)?\b',r.stdout,re.I),'previous_kernel_not_confirmed_terminal'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False,'paid_scaling_or_unknown'
+          r=call('kaggle','quota','--format','json')
+          assert r.returncode==0,'quota_unknown'
+          row=next(x for x in json.loads(r.stdout) if x.get('resource')=='GPU')
+          assert re.fullmatch(r'[0-9.]+h',row['remaining']) and re.fullmatch(r'[0-9TZ:+-]+',row['refreshAt'])
+          print('free_gpu_precheck='+json.dumps({k:row[k] for k in ('remaining','refreshAt')}))
+          PY
+      - name: Measure robustness on the frozen public author panel without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import collections,hashlib,json,statistics,urllib.request
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name):
+              with urllib.request.urlopen(root+name,timeout=25) as r:
+                  b=r.read(524289)
+              assert len(b)<=524288
+              p=json.loads(b)['predictions']
+              assert len(p)==len({x['id'] for x in p})==540
+              return {x['id']:x for x in p},hashlib.sha256(b).hexdigest()
+          a,sha=get('final_local_seed0.json')
+          b,sha2=get('final_hub_seed1.json')
+          assert set(a)==set(b) and all((a[i]['label'],a[i]['pred'])==(b[i]['label'],b[i]['pred']) for i in a)
+          cls=collections.defaultdict(list)
+          for v in a.values(): cls[v['label']].append(v['label']==v['pred'])
+          assert len(cls)==18
+          base=statistics.mean(statistics.mean(v) for v in cls.values())
+          print('ntl16_panel='+json.dumps(dict(rows=540,classes=18,ba=base,local_digest=sha,hub_digest=sha2)))
+          groupkey=next((k for k in ('prompt_id','prompt_group_id','prompt_hash','prompt') if all(isinstance(x.get(k),(str,int)) and x[k]!='' and b[i].get(k)==x[k] for i,x in a.items())),None)
+          if groupkey is None:
+              print('ntl16_stop=no_explicit_prompt_lineage_in_both_artifacts')
+              raise SystemExit(2)
+          groups=collections.defaultdict(list)
+          for v in a.values(): groups[v[groupkey]].append((v['label'],v['pred']==v['label']))
+          assert len(groups)==30 and all(len(g)==18 and len({y for y,v in g})==18 for g in groups.values()),'prompt_group_contract_failed'
+          ps=[statistics.mean(v for y,v in g) for g in groups.values()]
+          sensitivity=[(sum(ps)-p)/(len(ps)-1) for p in ps]
+          span=max(sensitivity)-min(sensitivity)
+          print('ntl16_result='+json.dumps(dict(groups=len(ps),group_weighted=statistics.mean(ps),lowest_group=min(ps),highest_group=max(ps),leave_one_span=span,admission_robust=span<=.02,no_leaderboard_claim=True)))
+          PY
