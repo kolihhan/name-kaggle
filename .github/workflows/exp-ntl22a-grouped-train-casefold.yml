@@ -1,0 +1,158 @@
+name: NTL-22A grouped TRAIN case-fold ablation
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl22a-grouped-train-casefold.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify private free CPU and run Dot V2 single variable once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, hashlib, io, json, math, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiSaveKernelRequest, ApiGetKernelRequest, ApiGetKernelSessionStatusRequest, KernelExecutionType
+          )
+          slug='ntl-exp22a-grouped-train-casefold-20261218'
+          target='kolihhan/'+slug
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              refs.update(normalize(x) for x in response.kernels or [])
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          assert target not in refs and not api.kernels_list(mine=True,search=slug,page_size=30), 'prior_kernel_no_restart'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              pending=[(ref,s) for ref,s in pool.map(state,sorted(refs)) if s not in terminal]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+json.dumps(pending),flush=True)
+          assert not pending,'same_competition_kernel_inflight_or_unknown'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          quota=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(quota)==1 and quota[0].get('refreshAt'), 'quota_reset_unknown'
+          f=quota[0]
+          now=datetime.now(timezone.utc)
+          reset=datetime.fromisoformat(f['refreshAt'])
+          assert now < reset and isinstance(f.get('remaining'),str), 'quota_window_unknown'
+          remaining=float(f['remaining'].removesuffix('h'))
+          assert math.isfinite(remaining) and remaining>=0 and f['remaining'].endswith('h')
+          print('prelaunch_budget='+json.dumps(dict(time=now.isoformat(),remaining=f['remaining'],total=f['total'],reset=reset.isoformat(),daily_gpu_h=round(remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),2),allocated_gpu_h=0,paid_scaling=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          for receipt in ('60037620','59899802'):
+              rows=[r for r in ledger if r.get('ref')==receipt]
+              assert len(rows)==1,'known_official_receipt_unavailable'
+                  state=str(rows[0].get('status','')).rsplit('.',1)[-1].upper()
+              assert state in {'PENDING','COMPLETE','COMPLETED','ERROR','FAILED','RUNNING','SUBMITTED','CANCELLED'},'unknown_receipt_state'
+              score=str(rows[0].get('publicScore') or '')
+              assert not score or re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',score), 'non_numeric_score'
+              print('official_'+receipt+'='+state+' public='+score,flush=True)
+          code="# Run exactly the Dot V2 repo script; surface only schema checks and aggregate metrics.\nfrom contextlib import redirect_stdout\nfrom pathlib import Path\nimport ast, csv, hashlib, io, json, math, os, sys, warnings\nfrom sklearn.exceptions import ConvergenceWarning\nfrom threadpoolctl import threadpool_limits\nassert not os.environ.get(\"KAGGLE_IS_COMPETITION_RERUN\"), \"private_only\"\nsource=\"\\\"\\\"\\\"One paired TRAIN diagnostic per invocation. Never downloads, saves or submits.\\\"\\\"\\\"\\nimport sys\\nimport pandas as pd\\nfrom sklearn.feature_extraction.text import TfidfVectorizer\\nfrom sklearn.model_selection import GroupKFold\\nfrom sklearn.metrics import balanced_accuracy_score\\nfrom sklearn.svm import LinearSVC\\nfrom sklearn.pipeline import make_pipeline\\n\\nVARIANTS = {\\\"22A\\\": {\\\"lowercase\\\": True}, \\\"22B\\\": {\\\"sublinear_tf\\\": True},\\n            \\\"22C\\\": {\\\"analyzer\\\": \\\"char_wb\\\"}}\\n\\ndef paired(data, column, variant):\\n    if column in {\\\"prompt_id\\\", \\\"id\\\", \\\"model\\\", \\\"prompt\\\"} or data[column].isna().any():\\n        raise ValueError(\\\"Use verified response text only\\\")\\n    X, y, groups = data[column], data.model, data.prompt_id\\n    scores = []\\n    for change in ({}, VARIANTS[variant]):\\n        opts = dict(analyzer=\\\"char\\\", ngram_range=(3, 4), lowercase=False,\\n                    min_df=2, max_features=30000)\\n        opts.update(change)\\n        pred = y.copy()\\n        for train, valid in GroupKFold(5).split(X, y, groups):\\n            pipe = make_pipeline(TfidfVectorizer(**opts), LinearSVC(random_state=42, max_iter=5000))\\n            pipe.fit(X.iloc[train], y.iloc[train])\\n            pred.iloc[valid] = pipe.predict(X.iloc[valid])\\n        scores.append(balanced_accuracy_score(y, pred))\\n    return dict(base=scores[0], candidate=scores[1], delta=scores[1]-scores[0])\\n\\nif __name__ == \\\"__main__\\\":\\n    path, column, variant = sys.argv[1:]\\n    df = pd.read_csv(path)\\n    if (len(df) != 2699 or df.id.nunique() != 2699 or df.model.nunique() != 18\\n            or df.prompt_id.nunique() != 150 or df[[\\\"model\\\", \\\"prompt_id\\\"]].isna().any().any()):\\n        raise ValueError(\\\"Unexpected TRAIN contract\\\")\\n    print(paired(df, column, variant))\\n\"\nraw=source.encode(\"utf-8\")\nassert hashlib.sha1(b\"blob \"+str(len(raw)).encode()+b\"\\x00\"+raw).hexdigest()==\"a1900d567f9833731b101fd6506746e52fc6fbb2\", \"script_git_blob_mismatch\"\nroot=Path(\"/kaggle/input\")\npaths=[p for p in (root/\"competitions/name-that-llm/train.csv\",root/\"name-that-llm/train.csv\") if p.is_file()]\nassert len(paths)==1, \"exact_official_train_not_found\"\nwith paths[0].open(encoding=\"utf-8-sig\",newline=\"\") as f:\n    names=set(next(csv.reader(f)))\nassert {\"id\",\"text\",\"model\",\"prompt_id\"} <= names, \"official_response_schema_mismatch\"\nbuf=io.StringIO()\nsys.argv=[\"dot_train_ablation.py\",str(paths[0]),\"text\",\"22A\"]\nwarnings.filterwarnings(\"error\",category=ConvergenceWarning)\nprint(\"ntl22a_preflight=script_hash_verified response_schema_verified free_private_cpu\",flush=True)\nwith threadpool_limits(limits=2), redirect_stdout(buf):\n    exec(compile(source,\"dot_train_ablation.py\",\"exec\"),{\"__name__\":\"__main__\"})\nscores=ast.literal_eval(buf.getvalue().strip())\nassert set(scores)=={\"base\",\"candidate\",\"delta\"} and all(math.isfinite(v) for v in scores.values())\npayload=dict(stage=\"ntl22a_casefold\",rule_head=\"c0ffd7815af539d1f185eac5e6075b9ecda9cceb\",script_blob=\"a1900d567f9833731b101fd6506746e52fc6fbb2\",rows=2699,prompts=150,classes=18,folds=5,not_independent=True,not_official=True,**scores)\noutput=Path(\"/kaggle/working/paired-summary.json\")\noutput.write_text(json.dumps(payload,sort_keys=True,allow_nan=False)+\"\\n\",encoding=\"utf-8\")\nprint(\"paired_result=\"+json.dumps(payload,sort_keys=True,allow_nan=False),flush=True)\n"
+          compile(code,'ntl22a_train_only_cpu','exec')
+          request=ApiSaveKernelRequest()
+          request.slug=target
+          request.new_title='NTL Exp22A Grouped Train Casefold 20261218'
+          request.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],
+              'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          request.language='python'; request.kernel_type='notebook'
+          request.enable_gpu=False; request.enable_tpu=False; request.enable_internet=False; request.is_private=True
+          request.session_timeout_seconds=900
+          request.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          request.competition_data_sources=['name-that-llm']
+          wire=json.loads(request.to_json())
+          assert wire.get('isPrivate') is True and not any(wire.get(k) for k in ('enableGpu','enableTpu','enableInternet','machineShape','datasetDataSources','modelDataSources','kernelDataSources'))
+          print('one_write_begin cpu=true private=true offline=true duration_seconds=900',flush=True)
+          with api.build_kaggle_client() as c:
+              try:
+                  result=c.kernels.kernels_api_client.save_kernel(request)
+              except Exception as e:
+                  print('write_uncertain_no_retry='+type(e).__name__,flush=True)
+                  raise SystemExit(2)
+              assert not result.error and not result.invalid_competition_sources,'save_rejected_no_retry'
+              d=json.loads(result.to_json())
+              print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+              assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int),'save_receipt_incomplete_no_retry'
+          state_value=''
+          deadline=time.monotonic()+1020
+          while time.monotonic()<deadline:
+              try:
+                  _,s=state(target)
+              except (AssertionError, subprocess.TimeoutExpired):
+                  s='read_unconfirmed'
+              if s!=state_value:
+                  print('canonical_kernel_state='+s,flush=True)
+                  state_value=s
+              if s in terminal: break
+              time.sleep(12)
+          assert state_value in {'complete','completed','succeeded','success'},'not_complete_no_retry'
+          from tempfile import TemporaryDirectory
+          from pathlib import Path
+          for _ in range(4):
+              with TemporaryDirectory() as d:
+                  try: cli('kernels','output',target,'-p',d)
+                  except AssertionError: pass
+                  f=Path(d)/'paired-summary.json'
+                  if f.is_file() and f.stat().st_size<3000:
+                      payload=json.loads(f.read_text())
+                      assert payload['stage']=='ntl22a_casefold' and payload['rule_head']=='c0ffd7815af539d1f185eac5e6075b9ecda9cceb' and payload['script_blob']=='a1900d567f9833731b101fd6506746e52fc6fbb2'
+                      assert (payload['rows'],payload['prompts'],payload['classes'],payload['folds'])==(2699,150,18,5)
+                      assert all(type(payload[k]) in (int,float) and math.isfinite(payload[k]) for k in ('base','candidate','delta'))
+                      assert math.isclose(payload['candidate']-payload['base'],payload['delta'],abs_tol=1e-12)
+                      print('paired_result='+json.dumps(payload,sort_keys=True,allow_nan=False),flush=True)
+                      break
+              time.sleep(8)
+          else: raise SystemExit('terminal_complete_but_metrics_unavailable')
+          PY
