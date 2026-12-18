@@ -1,0 +1,101 @@
+name: NTL 11 MYT source and live receipt preflight
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl-source-census-20261218.yml]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  read-only:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Count all MYT day runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?created=2026-12-17T16:00:00Z..2026-12-18T15:59:59Z&per_page=100" --jq '.workflow_runs[] | [.id,.status,.created_at] | @tsv'
+      - name: Read exact receipt, free tier, owned kernels and public source
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv, io, json, re, hashlib, subprocess, tempfile
+          from pathlib import Path
+          from datetime import datetime,timezone
+          from zoneinfo import ZoneInfo
+          from kaggle import api
+          def cli(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=65)
+              if p.returncode: raise ValueError('kaggle_cli_'+args[0]+'_'+args[1])
+              return p.stdout.strip()
+          def emit(k,v): print(k+'='+json.dumps(v,default=str),flush=True)
+          rows=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          match=[r for r in rows if str(r.get('ref'))=='60037620']
+          assert len(match)==1,'exact_receipt_missing'
+          emit('PAYSiS',{k:match[0].get(k) for k in ('ref','status','date','publicScore')})
+          q=json.loads(cli('quota','--format','json'))
+          emit('QUOTA',q)
+          owned=cli('kernels','list','--mine','--search','ntl','--csv','--page-size','50')
+          catalog=list(csv.DictReader(io.StringIO(owned)))
+          assert 0<len(catalog)<50 and all(re.fullmatch(r'kolihhan/[a-z0-9_-]+',x.get('ref','')) for x in catalog), 'owned_catalog_incomplete'
+          active=[]
+          for row in catalog:
+              state=cli('kernels','status',row['ref'])
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',state,re.I)
+              status=m.group(1).lower() if m else 'unknown'
+              if status not in {'complete','completed','succeeded','success','error','failed','cancelled','canceled'}: active.append([row['ref'],status])
+          emit('OWNED_CENSUS',{'checked':len(catalog),'active_or_unknown':active})
+          for user in ('areebbb','kozykappa','banany338'):
+              try:
+                  index=list(csv.DictReader(io.StringIO(cli('kernels','list','--user',user,'--competition','name-that-llm','--csv','--page-size','12'))))
+                  emit('CATALOG_'+user,[{k:x.get(k) for k in ('ref','title','lastRunTime')} for x in index if str(x.get('ref','')).startswith(user+'/')])
+              except Exception as e: emit('CATALOG_ERROR',[user,type(e).__name__])
+          try:
+              atlas=list(csv.DictReader(io.StringIO(cli('kernels','list','--search','ATLAS','--competition','name-that-llm','--csv','--page-size','12'))))
+              emit('ATLAS_CATALOG',[{k:x.get(k) for k in ('ref','title','lastRunTime')} for x in atlas])
+          except Exception as e: emit('ATLAS_LOOKUP_ERROR',type(e).__name__)
+          refs=['kozykappa/ntl-lb-0-741-dual-family-prompt-matching','banany338/name-that-llm-0-738-small-experiments-explained']
+          try:
+              refs+= [x['ref'] for x in atlas if re.fullmatch(r'[a-z0-9_-]+/[a-z0-9_-]*atlas[a-z0-9_-]*',x.get('ref',''))][:1]
+          except NameError: pass
+          try:
+              a=list(csv.DictReader(io.StringIO(cli('kernels','list','--user','areebbb','--competition','name-that-llm','--csv','--page-size','30'))))
+              refs += [x['ref'] for x in a if re.fullmatch(r'areebbb/[a-z0-9_-]+',x.get('ref','')) and re.search(r'744|i-m-better',str(x),re.I)][:2]
+          except Exception: pass
+          for ref in dict.fromkeys(refs):
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      cli('kernels','pull',ref,'-p',tmp,'-m'); p=Path(tmp)
+                      meta=json.loads((p/'kernel-metadata.json').read_text())
+                      src=(p/meta['code_file']).read_bytes()
+                      hits={}
+                      for label,pattern in {'prompt':'prompt.{0,9}match|prompt.{0,9}neighbor','group':'groupkfold|stratifiedgroupkfold','family':'within.family|family.gate','rank':'rankdata|argsort|sinkhorn','license':'apache|cc.by|mit license'}.items():
+                          hits[label]=len(re.findall(pattern,src.decode(),re.I))
+                      deps={k:meta.get(k) for k in ('dataset_sources','kernel_sources','model_sources')}
+                      emit('SOURCE_STATIC',{'ref':ref,'sha256':hashlib.sha256(src).hexdigest(),'declared_license':meta.get('license'),'mounts':deps,'code_markers':hits})
+                      for ds in (deps.get('dataset_sources') or [])[:24]:
+                          if not re.fullmatch(r'[a-z0-9_-]+/[a-z0-9_-]+',ds):continue
+                          d=p/'md'/ds.replace('/','_');d.mkdir(parents=True,exist_ok=True)
+                          try:
+                              cli('datasets','metadata',ds,'-p',str(d))
+                              dmeta=json.loads(next(d.glob('*.json')).read_text())
+                              emit('DEPENDENCY_DATASET_LICENSE',[ref,ds,[v.get('name') for v in dmeta.get('licenses',[]) if isinstance(v,dict)]])
+                          except Exception:emit('DEPENDENCY_DATASET_LICENSE',[ref,ds,None])
+              except Exception as e: emit('SOURCE_ERROR',[ref,type(e).__name__])
+          PY
