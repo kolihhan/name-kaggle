@@ -1,0 +1,76 @@
+name: NTL 22C numeric catalog and exact V1 state
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl22c-numeric-catalog.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Identify the original kernel by its numeric catalog ID
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python -u - <<'PY'
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          print('rules_head=c39c1482d5260fa4d358e59155803adc6d4a301d')
+          print('observed_at='+datetime.now(timezone.utc).isoformat())
+          original='ntl-exp22c-grouped-train-charwb-20261218'
+          matches={}
+          token=None
+          seen=set()
+          for n in range(12):
+              try:
+                  result=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              except Exception as exc:
+                  print('catalog_read_failed='+type(exc).__name__)
+                  raise SystemExit(2)
+              for row in result.kernels or []:
+                  if row.id==153062468:
+                      matches[(row.ref,row.current_version_number)]=row
+              token=result.next_page_token
+              if not token: break
+              if token in seen: raise SystemExit('catalog_pagination_unknown')
+              seen.add(token)
+          else: raise SystemExit('catalog_pagination_unknown')
+          if len(matches)!=1: raise SystemExit('original_numeric_id_not_uniquely_visible')
+          (ref,version),row=next(iter(matches.items()))
+          if ref.strip('/').lower() not in {'kolihhan/'+original,'code/kolihhan/'+original,'https://www.kaggle.com/code/kolihhan/'+original} or version!=1 or row.is_private is not True:
+              raise SystemExit('catalog_identity_version_or_privacy_not_confirmed')
+          print('catalog_original=153062468 V1 private=true')
+          req=ApiGetKernelSessionStatusRequest()
+          req.user_name,req.kernel_slug,req.version_label='kolihhan',original,'v1'
+          try:
+              with api.build_kaggle_client() as c:
+                  result=c.kernels.kernels_api_client.get_kernel_session_status(req)
+          except Exception as exc:
+              response=getattr(exc,'response',None)
+              print('exact_state_read_failed='+type(exc).__name__+' http='+str(getattr(response,'status_code',None)))
+              raise SystemExit(3)
+          s=getattr(result.status,'name','UNKNOWN').upper()
+          if s not in {'RUNNING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED','QUEUED','PENDING','UNKNOWN'}: s='UNKNOWN'
+          print('original_22c_state='+s)
+          PY
