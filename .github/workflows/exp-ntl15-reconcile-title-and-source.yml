@@ -1,0 +1,114 @@
+name: NTL evidence: reconcile native title and inspect public sources
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl15-reconcile-title-and-source.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Install Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read the existing kernel and official receipt without mutation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, io, json, os, re, subprocess, tempfile
+          from pathlib import Path
+          from kaggle import api
+          def call(*args, timeout=35):
+              return subprocess.run(args,capture_output=True,text=True,timeout=timeout)
+          def result(r):
+              if not r.returncode: return 'ok'
+              m=re.search(r'\b(400|401|403|404|429|500|502|503)\b',r.stderr)
+              return ('http_'+m.group()) if m else ('exit_'+str(r.returncode))
+          for state in ('queued','in_progress'):
+              r=call('gh','api','--paginate',f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs?status={state}&per_page=100",'--jq','.workflow_runs[].id')
+              ids=[x for x in r.stdout.split() if x.isdigit() and x!=os.environ['GITHUB_RUN_ID']]
+              print('other_actions_'+state+'='+json.dumps(ids) if r.returncode==0 else 'other_actions_'+state+'=unknown')
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest,ApiGetKernelSessionStatusRequest
+          target='kolihhan/ntl-exp15-fixed-confidence-router-cpu-20261218'
+          status='unknown'
+          with api.build_kaggle_client() as con:
+              k=con.kernels.kernels_api_client
+              def req(typ):
+                  r=typ(); r.user_name,r.kernel_slug,r.version_label=target.split('/')[0],target.split('/')[1],'v1'
+                  return r
+              try:
+                  d=json.loads(k.get_kernel(req(ApiGetKernelRequest)).to_json())
+                  direct_id={str(d.get(x,'')) for x in ('id','kernelId','scriptId')}
+                  for key in ('kernel','metadata','kernelMetadata','kernelBlob'):
+                      v=d.get(key)
+                      if isinstance(v,dict): direct_id.update(str(v.get(x,'')) for x in ('id','kernelId','scriptId'))
+                  matched='152965852' in direct_id
+                  print('canonical_title_get id_match='+str(matched)+' keys='+json.dumps(sorted(d)))
+                  if matched:
+                      status=str(json.loads(k.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).to_json()).get('status','unknown')).lower()
+                      if not re.fullmatch(r'[a-z_]+',status): status='unknown'
+              except Exception as e: print('canonical_title_read='+type(e).__name__)
+          if status=='unknown':
+              q=api.kernels_list_with_response(mine=True,search='NTL Exp15 Fixed Confidence Router CPU 20261218',page_size=50)
+              for e in (q.kernels or []):
+                  d=json.loads(e.to_json())
+                  ref=str(d.get('ref') or '')
+                  if not re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref): continue
+                  if not any(str(d.get(x,''))=='152965852' for x in ('id','kernelId','scriptId')): continue
+                  target=ref
+                  rr=call('kaggle','kernels','status',target)
+                  m=re.search(r'\\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\\b',rr.stdout,re.I)
+                  if rr.returncode==0 and m: status=m.group().lower()
+          print('exact_kernel_id=152965852 version=1 status='+status+' canonical_candidate='+target)
+          r=call('kaggle','competitions','submissions','name-that-llm','-v','-q')
+          rows=list(csv.DictReader(io.StringIO(r.stdout))) if r.returncode==0 else []
+          for number in ('60037620','59899802'):
+              found=[v for v in rows if v.get('ref')==number]
+              if len(found)==1:
+                  s=str(found[0].get('status',''))
+                  p=str(found[0].get('publicScore',''))
+                  if re.fullmatch(r'[A-Za-z._]+',s) and re.fullmatch(r'[0-9.]*',p): print('official_receipt='+number+' status='+s+' public='+p)
+              else: print('official_receipt='+number+' unknown '+result(r))
+          import hashlib
+          for slug in ('kozykappa/ntl-lb-0-741-dual-family-prompt-matching','banany338/name-that-llm-0-738-small-experiments-explained','areebbb/0-673-i-m-better'):
+              with tempfile.TemporaryDirectory() as d:
+                  rr=call('kaggle','kernels','pull',slug,'-m','-p',d,timeout=65)
+                  fs=[f for f in Path(d).iterdir() if f.is_file() and f.suffix in ('.ipynb','.py') and f.stat().st_size<4_000_000]
+                  if rr.returncode!=0 or len(fs)!=1:
+                      print('public_pull='+slug+' '+result(rr)+' source_files='+str(len(fs))); continue
+                  f=fs[0]; data=f.read_bytes()
+                  words=frozenset(re.findall(rb'[A-Za-z_][A-Za-z0-9_]*',data.lower()))
+                  inventory=[k for k,reg in (('license',rb'Apache[- ]2\\.0|MIT License|SPDX-License-Identifier'),('prompt_family',rb'family'),('other_models',rb'kaggle/input|from_pretrained'),('external_access',rb'https?://')) if re.search(reg,data,re.I)]
+                  print('public_pull='+slug+' sha256='+hashlib.sha256(data).hexdigest()+' static_hints='+json.dumps(inventory))
+          if status in ('queued','running','unknown'):
+              raise SystemExit(0)
+          q=api.quota_view().gpu_quota
+          if q is not None:
+              print('quota_remaining_min='+str((q.total_time_allowed-q.time_used).total_seconds()/60)+' paid_scaling='+str(q.is_pay_to_scale_enabled))
+          with tempfile.TemporaryDirectory() as d:
+              r=call('kaggle','kernels','output',target,'-p',d)
+              print('exact_output_read='+result(r))
+              fp=Path(d)/'paired-summary.json'
+              if fp.is_file() and fp.stat().st_size<5000:
+                  b=json.loads(fp.read_text())
+                  keys=['rows','prompt_groups','classes','q14_ba','combined_ba','delta','rescues','regressions','q14_vs_q25_disagreement','routed_rows','q25_changed_rows','advance_signal','not_clean_oof','not_lb']
+                  assert all(type(b.get(k)) in (int,float,bool) for k in keys)
+                  out={k:b[k] for k in keys}
+                  ci=b.get('ci95')
+                  if isinstance(ci,list) and len(ci)==2 and all(type(x) in (int,float) for x in ci): out['ci95']=ci
+                  print('paired_result='+json.dumps(out))
+              if status in ('error','failed'):
+                  logs=call('kaggle','kernels','logs',target)
+                  known=['asset_hash_check','asset_hash_mismatch','exact_official_train_count_0','unexpected_train_schema','rows_or_label_order','exact_truth_or_classes_not_equal','ModuleNotFoundError','FileNotFoundError','Input directory not found','Exceeded time limit']
+                  print('failure_markers='+json.dumps([x for x in known if x in logs.stdout]))
+          PY
