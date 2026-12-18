@@ -1,0 +1,84 @@
+name: NTL Paysis V1 direct public prediction submission (owner-requested once)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ntl-paysis-v1-direct-submit-20261218.yml]
+permissions: {contents: read}
+concurrency:
+  group: ntl-official-20261218
+  cancel-in-progress: false
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: python -m pip install -q kaggle==2.2.5 six==1.17.0 httpx==0.28.1
+      - name: Verify exact public V1 and submit unmodified prediction once
+        run: |
+          python -u - <<'PY'
+          import os,subprocess,json,csv,io,hashlib,datetime,re,httpx
+          from zoneinfo import ZoneInfo
+          import kaggle
+          comp='name-that-llm'
+          ref='paysis/ntl-743-pub27lp20'
+          marker='paysis-v1-direct-public-20261218'
+          digest='9e31eb7203aeb8db23a85478027f2f2a253f9fea4407ecaee740a272d3c6b38a'
+          token=os.environ['KAGGLE_API_TOKEN']
+          api=kaggle.api
+          def log(k,v):print(k+'='+json.dumps(v,default=str),flush=True)
+          def call(*args):
+              return subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=180)
+          def get(*args):
+              p=call(*args)
+              assert p.returncode==0,'STOP_CLI_FAILED_'+args[0]+'_'+args[1]
+              return p.stdout
+          def gate():
+              now=datetime.datetime.now(ZoneInfo('Asia/Kuala_Lumpur')).date()
+              assert now.isoformat()=='2026-12-18','STOP_DATE_CHANGED'
+              rows=list(csv.DictReader(io.StringIO(get('competitions','submissions',comp,'-v','-q'))))
+              assert rows and 'date' in rows[0] and 'description' in rows[0],'STOP_LEDGER_SCHEMA'
+              for row in rows:
+                  assert marker not in str(row) and 'paysis v1' not in str(row).lower(),'STOP_DUPLICATE'
+                  when=datetime.datetime.fromisoformat(row['date'].replace('Z','+00:00'))
+                  if when.tzinfo is None:when=when.replace(tzinfo=datetime.timezone.utc)
+                  assert when.astimezone(ZoneInfo('Asia/Kuala_Lumpur')).date()!=now,'STOP_DAILY_SUBMISSION_ALREADY_USED'
+              slots=int(api.competition_get_submission_limits(comp).num_allowed_now)
+              assert slots>=1,'STOP_NO_SLOTS'
+              log('AVAILABLE_SLOTS',slots)
+          gate()
+          with httpx.Client(follow_redirects=True,timeout=45,headers={'Authorization':'Bearer '+token}) as s:
+              s.get('https://www.kaggle.com')
+              hdr={'Authorization':'Bearer '+token,'Content-Type':'application/json','X-XSRF-TOKEN':s.cookies['XSRF-TOKEN']}
+              def post(route,data):
+                  r=s.post('https://www.kaggle.com/api/i/'+route,json=data,headers=hdr);r.raise_for_status();return r.json()
+              author,slug=ref.split('/')
+              vm=post('kernels.LegacyKernelsService/GetKernelViewModel',{'authorUserName':author,'kernelSlug':slug,'tab':'output'})
+              assert int(vm.get('currentVersionNumber',0))==1,'STOP_LATEST_VERSION_DRIFT'
+              assert 'submission.parquet' in json.dumps(vm.get('outputFiles',[])),'STOP_SUBMISSION_OUTPUT_UNVERIFIED'
+              items=post('kernels.KernelsService/ListKernelVersions',{'kernelId':int(vm['kernel']['id']),'sortOption':'VERSION_ID','pageSize':200})['items']
+              match=[x for x in items if (x.get('version') or {}).get('versionNumber')==1 and (x.get('run') or {}).get('id')]
+              assert len(match)==1 and match[0]['version'].get('id')==248455349,'STOP_EXACT_VERSION'
+              nb=post('kernels.KernelsService/GetKernelSessionSource',{'kernelSessionId':int(match[0]['run']['id']),'includeOutputIfAvailable':False})
+              cells=[{'cell_type':c.get('cell_type'),'source':''.join(c.get('source',[]))} for c in nb['cells']]
+              assert hashlib.sha256(json.dumps(cells,sort_keys=True).encode()).hexdigest()==digest,'STOP_SOURCE_DRIFT'
+              log('PINNED_SOURCE',{'ref':ref,'version':1,'sha256':digest,'best_author_score':vm.get('bestSubmissionScore'),'output':'submission.parquet'})
+          status=get('kernels','status',ref)
+          assert 'COMPLETE' in status.upper(),'STOP_PUBLIC_VERSION_NOT_COMPLETE'
+          gate()
+          p=call('competitions','submit',comp,'-k',ref,'-v','1','-f','submission.parquet','-m','Attributed unmodified Paysis V1 public notebook prediction; '+marker)
+          log('SUBMIT_EXIT',p.returncode)
+          def sanitize(s):
+              return re.sub(r'KGAT_[A-Za-z0-9_-]+|Bearer[ ]+[^ ]+|https?://[^ ]+','[REDACTED]',s.replace(token,'[REDACTED]'))
+          log('SUBMIT_RESPONSE',sanitize(p.stdout)[-1200:])
+          if p.returncode:
+              log('SUBMIT_ERROR',sanitize(p.stderr)[-1000:])
+              raise SystemExit('STOP_SUBMISSION_REJECTED_OR_UNKNOWN_NO_RETRY')
+          rows=list(csv.DictReader(io.StringIO(get('competitions','submissions',comp,'-v','-q'))))
+          matches=[{k:r.get(k) for k in ('ref','status','date','publicScore','description')} for r in rows if marker in str(r)]
+          log('OFFICIAL_RECEIPT',matches)
+          assert len(matches)==1,'STOP_RECEIPT_UNKNOWN_NO_RETRY'
+          PY
