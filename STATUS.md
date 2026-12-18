@@ -1,4 +1,6 @@
 # NTL current status
+> **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 CPU 队列。NTL-17/18/20 缺输入时列 BLOCKED，依次预检 22A/B/C，未验证不计 READY。 保留原排程与授权。
+
 
 ## 2026-12-18 · 17:00 MYT — public sources recovered; no model experiment launched
 
