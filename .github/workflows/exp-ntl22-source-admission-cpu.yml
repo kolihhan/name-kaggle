@@ -1,0 +1,127 @@
+name: NTL-22 public source admission
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl22-source-admission-cpu.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Static public source admission and read-only official receipt
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiSaveKernelRequest, ApiGetKernelRequest, ApiGetKernelSessionStatusRequest, KernelExecutionType
+          )
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from concurrent.futures import ThreadPoolExecutor
+          import hashlib, os
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=30)
+              assert r.returncode==0,'kaggle_read_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          refs=set(); tokens=set(); token=None
+          for _ in range(12):
+              p=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert p is not None
+              for obj in p.kernels or []:
+                  ref=str(getattr(obj,'ref','') or '').strip().lower()
+                  ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                  if not ref:
+                      d=json.loads(obj.to_json())
+                      ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',ref) and '..' not in ref
+                  refs.add(ref)
+              token=p.next_page_token
+              if not token: break
+              assert token not in tokens
+              tokens.add(token)
+          else: raise RuntimeError('catalog_pagination_exhaustion_unknown')
+          assert refs
+          def check(ref):
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',cli('kernels','status',ref),re.I)
+              return ref,m.group(1).lower() if m else 'unknown'
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              active=[pair for pair in pool.map(check,sorted(refs)) if pair[1] not in terminal]
+          print('owned_checked='+str(len(refs))+' nonterminal='+json.dumps(active),flush=True)
+          if active: raise SystemExit('active_or_unknown_read_only')
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False
+          print('quota='+cli('quota','--format','json'),flush=True)
+          for r in csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))):
+              if r.get('ref') in ('59899802','60037620'):
+                  score=r.get('publicScore') or ''
+                  status=r.get('status') or ''
+                  assert not score or re.fullmatch(r'\d+(?:\.\d+)?',score)
+                  assert re.fullmatch(r'[A-Za-z_]+',status)
+                  print('official='+json.dumps({'id':r['ref'],'status':status,'public':score}),flush=True)
+          owner_pattern=r'[a-z0-9_.-]+/[a-z0-9_.-]+'
+          catalogs={}
+          for owner in ('areebbb','kozykappa','banany338'):
+              hits=[]
+              try:
+                  for obj in api.kernels_list(user=owner,competition='name-that-llm',page_size=30):
+                      raw=str(getattr(obj,'ref','') or '').strip().lower()
+                      if not re.fullmatch(owner_pattern,raw) or '..' in raw or not raw.startswith(owner+'/'): continue
+                      title=str(getattr(obj,'title','') or '')
+                      score_marker=any(x in title or x in raw for x in ('744','741','738'))
+                      hits.append((not score_marker,raw,score_marker))
+              except Exception as exc:
+                  print('catalog_error='+owner+':'+type(exc).__name__,flush=True)
+              catalogs[owner]=sorted(set(hits))[:2]
+              print('public_catalog='+json.dumps({'owner':owner,'refs':catalogs[owner]}),flush=True)
+          picks={ref for rows in catalogs.values() for _,ref,_ in rows}
+          if not catalogs['banany338']:
+              picks.add('banany338/name-that-llm-0-738-small-experiments-explained')
+          picks.add('qasminumber/name-that-llm-v5')
+          markers={'atlas':'atlas','family':'family','perplexity':'perplexity','router':'router','lora':'lora','calibration':'temperature','fold':'fold','artifacts':'predict_proba','output':'submission.parquet','external_input':'/kaggle/input'}
+          for ref in sorted(picks):
+              with TemporaryDirectory() as d:
+                  result=subprocess.run(['kaggle','kernels','pull',ref,'-p',d,'-m'],capture_output=True,text=True,timeout=35)
+                  if result.returncode!=0:
+                      m=re.search(r'\b(401|403|404|429|500|502|503)\b',result.stderr+result.stdout)
+                      print('admission='+json.dumps({'ref':ref,'pull':'failed','http':m.group(1) if m else 'unconfirmed'}),flush=True)
+                      continue
+                  source=[p for p in Path(d).iterdir() if p.suffix in ('.py','.ipynb') and p.is_file() and p.stat().st_size<2_000_000]
+                  if len(source)!=1:
+                      print('admission='+json.dumps({'ref':ref,'pull':'ok','reason':'source_shape_unverified'}),flush=True);continue
+                  raw=source[0].read_bytes()
+                  if source[0].suffix=='.ipynb':
+                      cells=json.loads(raw).get('cells',[])
+                      code='\n'.join(''.join(c.get('source',[])) for c in cells if c.get('cell_type')=='code')
+                  else: code=raw.decode('utf-8',errors='replace')
+                  p=Path(d)/'kernel-metadata.json'
+                  meta=json.loads(p.read_text()) if p.is_file() and p.stat().st_size<100_000 else {}
+                  version=next((v for k,v in meta.items() if k in ('version','version_number','versionNumber') and type(v) is int),None)
+                  allow={'CC0-1.0','CC-BY-4.0','CC-BY-SA-4.0','Apache-2.0','MIT','GPL-3.0','CC BY 4.0','CC BY-SA 4.0'}
+                  licenses=sorted({v for k,v in meta.items() if 'license' in k.lower() and isinstance(v,str) and v in allow})
+                  print('admission='+json.dumps({'ref':ref,'pull':'ok','sha256':hashlib.sha256(raw).hexdigest(),'version_metadata':version,'recognized_notebook_licenses':licenses,'markers':[k for k,v in markers.items() if v in code.lower()],'mounted_counts':{k:len(meta[k]) for k in ('dataset_sources','kernel_sources','model_sources') if isinstance(meta.get(k),list)}}),flush=True)
+          PY
