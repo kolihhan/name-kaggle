@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   experiment:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_number == 2 && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -81,7 +81,7 @@ jobs:
                   score=r.get('publicScore') or ''
                   status=r.get('status') or ''
                   assert not score or re.fullmatch(r'\d+(?:\.\d+)?',score)
-                  assert re.fullmatch(r'[A-Za-z_]+',status)
+                  status=next((v for v in ('complete','completed','pending','running','error','failed','submitted','queued','cancelled','canceled') if re.search(r'\b'+v+r'\b',status.lower())), 'unrecognized')
                   print('official='+json.dumps({'id':r['ref'],'status':status,'public':score}),flush=True)
           owner_pattern=r'[a-z0-9_.-]+/[a-z0-9_.-]+'
           catalogs={}
@@ -124,4 +124,12 @@ jobs:
                   allow={'CC0-1.0','CC-BY-4.0','CC-BY-SA-4.0','Apache-2.0','MIT','GPL-3.0','CC BY 4.0','CC BY-SA 4.0'}
                   licenses=sorted({v for k,v in meta.items() if 'license' in k.lower() and isinstance(v,str) and v in allow})
                   print('admission='+json.dumps({'ref':ref,'pull':'ok','sha256':hashlib.sha256(raw).hexdigest(),'version_metadata':version,'recognized_notebook_licenses':licenses,'markers':[k for k,v in markers.items() if v in code.lower()],'mounted_counts':{k:len(meta[k]) for k in ('dataset_sources','kernel_sources','model_sources') if isinstance(meta.get(k),list)}}),flush=True)
+          with TemporaryDirectory() as d:
+              ref='josephadamski91/ntl-atlas-qwen3-8b-v1'
+              reply=subprocess.run(['kaggle','datasets','metadata',ref,'-p',d],capture_output=True,text=True,timeout=30)
+              files=[p for p in Path(d).glob('*.json') if p.is_file() and p.stat().st_size<100_000]
+              m=json.loads(files[0].read_text()) if reply.returncode==0 and len(files)==1 else {}
+              raw=m.get('licenses') or []
+              reported=[x.get('name') for x in raw if isinstance(x,dict) and isinstance(x.get('name'),str) and re.fullmatch(r'[a-zA-Z0-9 ._+()-]{1,80}',x['name'])]
+              print('atlas_asset='+json.dumps({'ref':ref,'metadata_ok':bool(m),'licenses':reported}),flush=True)
           PY
