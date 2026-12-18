@@ -3,6 +3,13 @@
 
 
 
+## 2026-12-18 · 21:00 MYT — Dot V2, 22C receipt read blocked
+
+- Round `NTL-20261218-2100`, task `6b1447d5cd4c8191bf4d4665da20036b`, input HEAD `bf08891a42694545927aee49b9b606057701c199`; first Actions **21:03:28 MYT**. Whole-repository queued/in_progress read returned 0/0 before verification workflow. Original launch receipt confirms private offline CPU **#153062468 V1** was accepted at 19:56:49; current native execution status, paired metric, error samples and current quota **UNKNOWN**.
+- [Read-only CLI check](https://github.com/kolihhan/name-kaggle/actions/runs/50300947539/job/155154527634) stopped at original kernel status (`kaggle_read_only_query_failed`); [one version-specific SDK fallback](https://github.com/kolihhan/name-kaggle/actions/runs/50301054658/job/155154881960), commit `bfae7d87fbfc333bdf5e6cbfe3edbb65033c9e8d`, got **HTTP 403** on `ListKernelSessionOutput` at 21:04:18 MYT. Neither read started a Kaggle run. This is a read-access failure, not proof of kernel failure or invalid global credentials. No further identical read or resave.
+- **BLOCKED** (no new experiment): cannot exclude an unresolved original run. 22A/B do not repeat; 22C awaiting exact receipt. 17/18/20 still BLOCKED on admissible aligned independent inputs; the [historical grouped reliability report](artifacts/research/ntl-ruler-2699-prompt-oof-reliability-20261118.md) also cautions this small local ruler did not reliably track official movement. No weak replacement run. Next use the canonical numeric kernel identity/receipt lookup (not the same slug-based read) to determine the original terminal state once, without resaving; if access denial persists, request only confirmation of the original notebook status/ownership, not credentials. Separately admit only an independently pinned, licensed full18 input.
+- No new submission, no score change verified: last-confirmed #60037620 **.752 COMPLETE** (12/18 slot already used) and #59899802 **.738 COMPLETE**. This round: new native experiments 0, conclusions 0, new native technical failures UNKNOWN, read failures 2, formal submissions 0, GPU allocated 0, human intervention 0.
+
 ## 2026-12-18 · 20:00 MYT scheduled — Dot V2 paired 22B result, 22C accepted
 
 - Round `NTL-20261218-2000`, task `6b1447d5cd4c8191bf4d4665da20036b`, live rules HEAD `544f08f4a2cd25ed236999371074045bf5643018`. [Actions #50290230584 / job 155118248939](https://github.com/kolihhan/name-kaggle/actions/runs/50290230584/job/155118248939), commit `6a6ffe75775063376c7ab08f77b94e89d4d27724`, run created at **19:56:30 MYT** for the 20:00 slot. No other repository Actions queued or in progress at precheck.
