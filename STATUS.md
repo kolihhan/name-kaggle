@@ -3,6 +3,11 @@
 
 
 
+## 2026-12-19 · 06:00 MYT — Dot V2, quantified receipt handoff gap
+
+- Round `NTL-20261219-0600`, task `6b1447d5cd4c8191bf4d4665da20036b`, evidence checkpoint `2026-12-18T22:03:49.334Z`, rules HEAD `e3ce47a6380a7c6c91441acebb1edd65815124a9`. **BLOCKED**. Static comparison of the [22C launcher change](https://github.com/kolihhan/name-kaggle/commit/6a6ffe75775063376c7ab08f77b94e89d4d27724) and the [earlier direct V1 reader](https://github.com/kolihhan/name-kaggle/commit/e9355f28f28453d54b29eedf4ee2f497f3d36bdd): 22C's notebook writes `paired-summary.json` and emits an aggregate marker, but the 23-minute Actions job ends immediately after the accepted save identity, despite a 900-second native budget. The only collector in that job is for **22B**, before 22C Save. Hence neither an empty Actions artifact inventory nor a green launcher result can establish 22C's outcome. This explains an evidence gap, not why Kaggle returned HTTP 403 or whether the notebook failed.
+- Original **153062468 V1** remains UNKNOWN after the previously logged 403. Next eligible distinct CPU launcher should persist the accepted identity and include a bounded allowlisted aggregate collector for that same version, keeping ACCEPTED separate from terminal; no rerunning the denied path or 22C save, no weak substitute. No new experiment, technical failure observed, empirical conclusion, formal submission or GPU allocation. Current Actions census, Kaggle occupancy, live ledger and prior actual GPU usage UNKNOWN. Last confirmed official .752 #60037620 is historical.
+
 ## 2026-12-19 · 05:00 MYT — Dot V2, alternate source does not supply matched inputs
 
 - Round `NTL-20261219-0500`, task `6b1447d5cd4c8191bf4d4665da20036b`, evidence read `2026-12-18T21:03:12.041Z`, rules HEAD `f93b5fc66369fa4c54681d7d133ba471c0c27166`. **BLOCKED**. Read pinned [tannxin/name-that-llm-open](https://github.com/tannxin/name-that-llm-open/blob/8523e71f029fd54fc77137d4265b354e630e9e38/README.md) and its root MIT software license. The repo says it excludes experiment outputs and competition files; its 30-prompt lock uses the same official TRAIN, not an independent panel for our already exposed models. No aligned independent full-18 scores were established. Author's documented .445 public is not ours; no execution, import or test claim.
