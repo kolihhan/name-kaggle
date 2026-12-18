@@ -1,5 +1,11 @@
 # NTL current status
 
+## 2026-12-18 · 14:05 MYT — NTL-16B resolves prompt lineage
+
+- [Actions #50237089881 / job 154940567716](https://github.com/kolihhan/name-kaggle/actions/runs/50237089881/job/154940567716), commit `f72e5dedb38af407f4ba036754d53dbb5acf2775`. Private offline CPU **kernel 152995833 V1**, `kolihhan/ntl-exp16b-train-id-join-cpu-20261218`, COMPLETE. Repo concurrency gate passed and 50 owned competition kernels had no nonterminal state before launch. 14:05 MYT GPU remaining **27.23/30h**, paid scaling off, resets 12/19 08:00 MYT, actual GPU 0. #60037620 still PENDING, slot used, no new submission.
+- Both pinned public author predictions joined **540/540 exact TRAIN IDs and labels**, **30 groups × 18 classes**, without order inference or exporting rows. BA **61.11%**, prompt median **63.89%**, range **27.78%–77.78%**, 4/30 prompts under 50%. Leave-one-prompt-out BA span **1.72 pp**, passes predeclared 2 pp sensitivity gate, but some entire prompt groups fail badly. This proves dataset identity and one robustness test on the frozen panel, not clean model provenance, competitive gain, or official score. No model policy changed.
+- Next: use these validated group joins for family-wise attribution of the weak prompts before testing a separately qualified specialist. Keep NTL-17/18/20 held to their clean-score guards rather than mistaking this author's 61.11% for a comparable official baseline.
+
 ## 2026-12-18 · 14:00 MYT — NTL-16B exact TRAIN-key recovery
 
 - New input relative to failed NTL-16: join the two immutable public 540-row author predictions to official **TRAIN** on exact IDs in private offline Kaggle. Do not infer prompt membership from row order, filenames, or labels. Require all 540 IDs and labels to match official TRAIN and 30 verified groups containing all 18 classes each; otherwise stop. The model predictions stay frozen. Compare class-only BA with per-prompt lower-tail coverage and leave-one-prompt-out span; stop if span >2 pp or linkage is incomplete. This can establish prompt sensitivity of the author component only, not independently proven OOF or a leaderboard score. Expected ≤4 minutes private CPU, 0 GPU; no access to test, labels beyond TRAIN, or raw competition output.
