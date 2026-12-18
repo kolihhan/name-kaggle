@@ -1,0 +1,170 @@
+name: NTL-19 provider error decomposition on frozen TRAIN join
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl19-provider-errors-cpu.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify pinned public author files without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import os,json,hashlib,urllib.request,re
+          from pathlib import Path
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name,sha):
+              with urllib.request.urlopen(root+name,timeout=25) as r: raw=r.read(524289)
+              assert len(raw)<=524288 and hashlib.sha256(raw).hexdigest()==sha
+              rows=json.loads(raw)['predictions']
+              m={str(x['id']):[str(x['label']),str(x['pred'])] for x in rows}
+              assert len(rows)==len(m)==540 and all(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',z) for k,v in m.items() for z in (k,*v))
+              return m
+          a=get('final_local_seed0.json','05d8a14b86ecc1d7e65b7fcc46d43c25636bbbf9d22ce4ee75c30ce6b7d72470')
+          b=get('final_hub_seed1.json','badd83d53685d1d3b40b76848b9b31e02d61872030ef0e5ff7e1f141e649f984')
+          assert a==b
+          (Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').write_text(json.dumps(a,separators=(',',':')))
+          PY
+      - name: Verify private free CPU and start once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiSaveKernelRequest, ApiGetKernelRequest, ApiGetKernelSessionStatusRequest, KernelExecutionType
+          )
+          slug='ntl-exp19-provider-errors-cpu-20261218'
+          target='kolihhan/'+slug
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              refs.update(normalize(x) for x in response.kernels or [])
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          assert target not in refs and not api.kernels_list(mine=True,search=slug,page_size=30), 'prior_kernel_no_restart'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              pending=[(ref,s) for ref,s in pool.map(state,sorted(refs)) if s not in terminal]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+json.dumps(pending),flush=True)
+          assert not pending,'same_competition_kernel_inflight_or_unknown'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          print('prelaunch_gpu_quota_time='+datetime.now(timezone.utc).isoformat()+' quota='+json.dumps({'used_min':q.time_used.total_seconds()/60,'quota_min':q.total_time_allowed.total_seconds()/60,'paid_scaling':False}),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          print('quota_read='+cli('quota','--format','json'),flush=True)
+          prior=cli('kernels','status','kolihhan/ntl-exp16b-train-id-join-cpu-20261218')
+          assert re.search(r'\bcomplete(?:d)?\b',prior,re.I),'last_accepted_kernel_not_terminal'
+          found=[r for r in ledger if r.get('ref')=='60037620']
+          assert len(found)==1,'daily_official_ledger_receipt_unknown'
+          print('existing_official_60037620_status='+str(found[0].get('status'))+' public='+str(found[0].get('publicScore')),flush=True)
+          from pathlib import Path
+          import os
+          data=(Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').read_text()
+          code='PUBLIC_DATA='+repr(data)+'\n'+"\nimport os,json,csv,statistics,re,collections,random\nfrom pathlib import Path\nassert not os.environ.get('KAGGLE_IS_COMPETITION_RERUN')\nroot=Path('/kaggle/input')\np=[z for z in (root/'competitions/name-that-llm/train.csv',root/'name-that-llm/train.csv') if z.is_file()]\nassert len(p)==1\nwith p[0].open(encoding='utf-8-sig',newline='') as f:\n    rdr=csv.DictReader(f)\n    assert {'id','model','prompt_id'} <= set(rdr.fieldnames or ())\n    train={r['id']:(r['model'],r['prompt_id']) for r in rdr}\nassert len(train)==2699\na=json.loads(PUBLIC_DATA); groups=collections.defaultdict(list)\nassert len(a)==540 and all(i in train and train[i][0]==truth for i,(truth,pred) in a.items()),'join_drift'\nclasses={truth for truth,pred in a.values()}\nassert len(classes)==18 and all(pred in classes for _,pred in a.values()),'label_contract'\nfor i,(truth,pred) in a.items():\n    g=train[i][1]; assert g; groups[g].append((truth,pred))\nassert len(groups)==30 and all(len(rows)==18 and {t for t,p in rows}==classes for rows in groups.values()),'group_contract'\npatterns={\n 'openai':r'^(?:openai[/:_.-])?(?:gpt|chatgpt|o[134](?![a-z]))',\n 'anthropic':r'^(?:anthropic[/:_.-])?claude',\n 'google':r'^(?:google[/:_.-])?(?:gemini|gemma)',\n 'alibaba':r'^(?:alibaba[/:_.-]|qwen[/:_.-])?(?:qwen|qwq)',\n 'meta':r'^(?:meta(?:-llama)?[/:_.-])?llama',\n 'zhipu':r'^(?:z-ai[/:_.-]|zhipu[/:_.-])?glm',\n 'moonshot':r'^(?:moonshot(?:ai)?[/:_.-])?kimi',\n 'deepseek':r'^(?:deepseek-ai[/:_.-])?deepseek',\n 'mistral':r'^(?:mistralai[/:_.-])?(?:mistral|minist?ral|mixtral|magistral|devstral)',\n 'xai':r'^(?:x-ai[/:_.-]|xai[/:_.-])?grok',\n 'minimax':r'^(?:minimax[/:_.-])?minimax',\n 'tencent':r'^(?:tencent[/:_.-])?hunyuan',\n 'bytedance':r'^(?:bytedance[/:_.-])?(?:doubao|seed)',\n 'cohere':r'^(?:cohere[/:_.-])?command',\n 'baidu':r'^(?:baidu[/:_.-])?ernie',\n 'stepfun':r'^(?:stepfun[/:_.-])?step',\n 'nvidia':r'^(?:nvidia[/:_.-])?nemotron',\n 'microsoft':r'^(?:microsoft[/:_.-])?phi',\n 'xiaomi':r'^(?:xiaomi[/:_.-])?mimo',\n}\nm={x:[g for g,p in patterns.items() if re.search(p,x.lower())] for x in classes}\nunknown=sum(len(v)!=1 for v in m.values())\nd={'rows':len(a),'groups':len(groups),'unknown':unknown}\nif not unknown:\n    fs={x:v[0] for x,v in m.items()}; counts=collections.Counter(fs.values())\n    s=[]\n    for rows in groups.values():\n        wrong=[(x,y) for x,y in rows if x!=y]\n        same=sum(fs[x]==fs[y] for x,y in wrong)\n        expected=sum((counts[fs[x]]-1)/17 for x,y in wrong)\n        s.append((len(wrong),same,expected))\n    n,k,e=map(sum,zip(*s)); assert n>0\n    prng=random.Random(1912); boot=[]\n    s=sorted(s)\n    for _ in range(4000):\n        pick=prng.choices(s,k=30); nn,kk,ee=map(sum,zip(*pick))\n        boot.append((kk-ee)/nn)\n    boot.sort()\n    d.update(wrong=n,same=k,cross=n-k,expected_fraction=e/n,observed_fraction=k/n,\n             excess=k/n-e/n,ci_lower=boot[100],ci_upper=boot[3899],\n             weak_groups=sum(nn>9 for nn,_,_ in s),weak_same=sum(kk for nn,kk,_ in s if nn>9),\n             weak_wrong=sum(nn for nn,_,_ in s if nn>9),pass_gate=k/n>=.5 and boot[100]>0)\nPath('/kaggle/working/ntl19-summary.json').write_text(json.dumps(d))\n"
+          compile(code,'ntl19_train_only_cpu','exec')
+          request=ApiSaveKernelRequest()
+          request.slug=target
+          request.new_title='NTL Exp19 Provider Errors CPU 20261218'
+          request.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],
+             'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          request.language='python'; request.kernel_type='notebook'
+          request.enable_gpu=False; request.enable_tpu=False; request.enable_internet=False; request.is_private=True
+          request.session_timeout_seconds=240
+          request.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          request.competition_data_sources=['name-that-llm']
+          wire=json.loads(request.to_json())
+          assert wire.get('isPrivate') is True and not any(wire.get(k) for k in ('enableGpu','enableTpu','enableInternet','machineShape'))
+          print('one_write_begin cpu=true private=true offline=true duration_seconds=240',flush=True)
+          def select(cls):
+              r=cls()
+              r.user_name,r.kernel_slug,r.version_label='kolihhan',slug,'v1'
+              return r
+          with api.build_kaggle_client() as c:
+              k=c.kernels.kernels_api_client
+              try:
+                  result=k.save_kernel(request)
+              except Exception as e:
+                  print('write_uncertain_no_retry='+type(e).__name__,flush=True)
+                  raise SystemExit(2)
+              assert not result.error and not result.invalid_competition_sources, 'save_rejected_no_retry'
+              d=json.loads(result.to_json())
+              print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+              last=''
+              for _ in range(49):
+                  try:
+                      res=k.get_kernel_session_status(select(ApiGetKernelSessionStatusRequest))
+                      s=str(json.loads(res.to_json()).get('status','')).lower()
+                      if s and s!=last: print('kernel_state='+s,flush=True); last=s
+                      if s in {'complete','completed','succeeded','success','error','failed','cancelled','canceled'}:
+                          break
+                  except Exception as e:
+                      print('status_read_error='+type(e).__name__,flush=True)
+                  time.sleep(12)
+              assert last in {'complete','completed','succeeded','success'},'terminal_not_complete_no_retry'
+              from tempfile import TemporaryDirectory
+              for _ in range(4):
+                  with TemporaryDirectory() as d:
+                      try: cli('kernels','output',target,'-p',d)
+                      except AssertionError: pass
+                      f=Path(d)/'ntl19-summary.json'
+                      if f.is_file() and f.stat().st_size<3000:
+                          o=json.loads(f.read_text())
+                          keep={'rows','groups','unknown','wrong','same','cross','expected_fraction','observed_fraction','excess','ci_lower','ci_upper','weak_groups','weak_same','weak_wrong','pass_gate'}
+                          assert set(o)<=keep and all(type(v) in (int,float,bool) for v in o.values())
+                          print('ntl19_result='+json.dumps(o),flush=True)
+                          break
+                  time.sleep(12)
+              else: raise SystemExit('terminal_complete_but_metrics_unavailable')
+          PY
