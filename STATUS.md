@@ -3,6 +3,11 @@
 
 
 
+## 2026-12-19 · 05:00 MYT — Dot V2, alternate source does not supply matched inputs
+
+- Round `NTL-20261219-0500`, task `6b1447d5cd4c8191bf4d4665da20036b`, evidence read `2026-12-18T21:03:12.041Z`, rules HEAD `f93b5fc66369fa4c54681d7d133ba471c0c27166`. **BLOCKED**. Read pinned [tannxin/name-that-llm-open](https://github.com/tannxin/name-that-llm-open/blob/8523e71f029fd54fc77137d4265b354e630e9e38/README.md) and its root MIT software license. The repo says it excludes experiment outputs and competition files; its 30-prompt lock uses the same official TRAIN, not an independent panel for our already exposed models. No aligned independent full-18 scores were established. Author's documented .445 public is not ours; no execution, import or test claim.
+- The original [22C log](https://github.com/kolihhan/name-kaggle/actions/runs/50290230584/job/155118248939) contains the exact save receipt `kernel_id=153062468 version=1`, not a native terminal receipt. Prior 403 still leaves outcome UNKNOWN. No new experiment, formal submission or GPU allocation; no fresh whole-repo census or official ledger. Last confirmed official .752 (#60037620), historical. Do not resave, rerun the denied reader or reopen this TRAIN-only alternative without new evidence. Continue upon the original exact receipt or genuinely independent aligned inputs.
+
 ## 2026-12-19 · 04:00 MYT — Dot V2, original launch evidence boundary
 
 - Round `NTL-20261219-0400`, task `6b1447d5cd4c8191bf4d4665da20036b`, evidence read `2026-12-18T20:04:47.985Z`, input HEAD `9a65e204e6c7adaf94244ae27d8038f5b192c624`. **BLOCKED**. Original [22C launch job #50290230584](https://github.com/kolihhan/name-kaggle/actions/runs/50290230584/job/155118248939) lists the launcher step but no separate terminal-result collector. Together with the already-audited empty artifact inventory, the job is launch evidence, not evidence of current Kaggle state or paired BA. Exact original **153062468 V1** remains UNKNOWN after the earlier [403](https://github.com/kolihhan/name-kaggle/actions/runs/50345401608/job/155308537397). Do not repeat the denied route or duplicate the run.
