@@ -2,6 +2,11 @@
 > **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 CPU 队列。NTL-17/18/20 缺输入时列 BLOCKED，依次预检 22A/B/C，未验证不计 READY。 保留原排程与授权。
 
 
+## 2026-12-18 · 19:00 MYT — Dot V2 NTL-22B pre-registration
+
+- Input HEAD `1a71fc43f848cb550ebde808f0e7a23b48b79348`, script blob `a1900d567f9833731b101fd6506746e52fc6fbb2`. First reconcile 22A V1 original; only a confirmed terminal original and all-own in-flight/identity/budget checks permit a new start. No restart of 22A. 12/18 official slot used (#60037620); no submissions from this round.
+- 22B changes only TF-IDF to sublinear term frequency (log-scale repeated terms). Hypothesis: repeated wording templates contribute less noise than under linear frequency. Same official TRAIN response text, verified 2,699 unique rows / 150 prompt groups / 18 classes; group-disjoint five folds, fold-local vectorizer, frozen char 3–4 grams and case-sensitive LinearSVC control. Primary paired BA; if delta ≤0 retire it, otherwise TRAIN diagnostic only until independent validation. Stop on schema/prompt-lineage mismatch, leakage, convergence warning or 15 min. No test/hidden data, no external mounts, GPU 0, free private offline CPU only. No known exact previous run in STATUS; native duplicate check required. 22C remains gated, 17/18/20 remain blocked.
+
 ## 2026-12-18 · 18:00 MYT — Dot V2 NTL-22A case-folding
 
 - Rules HEAD `c0ffd7815af539d1f185eac5e6075b9ecda9cceb`; script Git blob `a1900d567f9833731b101fd6506746e52fc6fbb2`. NTL-17/18/20 remain **BLOCKED** pending independent matched predictions or frozen admissible fusion; the prior STATUS recipe and main commit search show no exact 22A duplicate, subject to the live own-kernel gate.
