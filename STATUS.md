@@ -1,5 +1,11 @@
 # NTL current status
 
+## 2026-12-18 · 10:00 MYT — owner-requested Paysis V1 direct reproduction
+
+- Owner explicitly selected direct public-notebook submission like Banany338, without a private rerun. Exact source [Paysis ntl-743-pub27lp20 V1](https://www.kaggle.com/code/paysis/ntl-743-pub27lp20?scriptVersionId=383651168), kernel version ID 248455349, source SHA-256 `9e31eb7203aeb8db23a85478027f2f2a253f9fea4407ecaee740a272d3c6b38a`. No changes to author code, model, inputs or predictions. Attributed external reproduction, not independent research.
+- [Read-only preflight](https://github.com/kolihhan/name-kaggle/actions/runs/50205711807/job/154837591889): source/pulled notebook digest agrees; public kernel COMPLETE, submission.parquet listed, network disabled; author score 0.752 for V1 (title says 0.743); 5 Kaggle submission slots and no MYT-day or Paysis receipt, 27.23/30 GPU hours remaining. Credits/source notices present; automated mount-license metadata was inconclusive (not a license clearance claim). Direct Kaggle-native submission references the public kernel in place, without copying notebook weights or competition data externally.
+- Expected: official scoring of the unchanged V1; own .738 (#59899802) remains incumbent until a new COMPLETE receipt proves otherwise. Stop on source/version or output drift, unavailable/duplicate daily slot, rejection or uncertain receipt. No retries on uncertainty, no GPU development run, no paid compute, no changes to independent research queue. Pending launch.
+
 ## 2026-12-18 · 01:00 MYT research round — close exact receipt; decoder gate follow-up
 
 - NTL-13 completed from the exact receipt (no new readback): #59899802 = 0.738 public; no GPU or submission. .730 V29 remains a separate comparison reference; no immutable row-aligned prompt holdout was found.
