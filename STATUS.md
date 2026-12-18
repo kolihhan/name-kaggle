@@ -3,6 +3,12 @@
 
 
 
+## 2026-12-18 · 22:00 MYT — Dot V2, 22C numeric receipt unconfirmed
+
+- Round `NTL-20261218-2200`, task `6b1447d5cd4c8191bf4d4665da20036b`; rules HEAD `c39c1482d5260fa4d358e59155803adc6d4a301d`. [Read-only Actions #50310303701 / job 155186594974](https://github.com/kolihhan/name-kaggle/actions/runs/50310303701/job/155186594974), commit `c751efbfe847a445d38ae6df66426c2554d0d444`, made its Kaggle observation at **21:59:22 MYT**. The workflow found no other queued/in-progress Actions at its gate. The authenticated own-competition catalog did not uniquely expose original numeric kernel **153062468 V1** (`original_numeric_id_not_uniquely_visible`); the version-specific status call was not reached. This is not evidence of a missing or failed Kaggle kernel. Native status, output, current free quota and whole-day count remain UNKNOWN.
+- **BLOCKED**: keep the original receipt; no resave, new native experiment, competing compute or formal submission. No additional repeat read. Please open [the original private notebook](https://www.kaggle.com/code/kolihhan/ntl-exp22c-grouped-train-charwb-20261218) while signed into the owner account, open Versions, and report just V1's status (or “not visible”). If the status is terminal, reconcile this run and evaluate any aggregate paired result still available. Do not send credentials or raw competition data.
+- No executable independent matched input appeared for 17/18/20 at this HEAD. Keep the spent training folds separate from official validation; do not launch a low-value repeat while the original is unconfirmed. Last verified official **.752 #60037620** vs **.738 #59899802**; these were not queried afresh in this run, and 12/18's known formal slot was used. This round initiated zero experiments, zero submissions and allocated zero Kaggle GPU; zero verified new conclusions or native technical failures (actual 22C outcome UNKNOWN). One read-path failure; proactive request to the owner, no intervention received yet.
+
 ## 2026-12-18 · 21:00 MYT — Dot V2, 22C receipt read blocked
 
 - Round `NTL-20261218-2100`, task `6b1447d5cd4c8191bf4d4665da20036b`, input HEAD `bf08891a42694545927aee49b9b606057701c199`; first Actions **21:03:28 MYT**. Whole-repository queued/in_progress read returned 0/0 before verification workflow. Original launch receipt confirms private offline CPU **#153062468 V1** was accepted at 19:56:49; current native execution status, paired metric, error samples and current quota **UNKNOWN**.
