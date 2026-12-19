@@ -3,6 +3,14 @@
 
 
 
+## Current queue · 12/20 06:00 MYT (supersedes historic next-step rows)
+
+- **22A CLOSED / technical failure**: [exact terminal receipt](https://github.com/kolihhan/name-kaggle/actions/runs/50281287193/job/155088000095) and [launcher attribution](https://github.com/kolihhan/name-kaggle/actions/runs/50282599470/job/155092372745) show the aggregate serialization error, not a casefold result. Do not relaunch.
+- **22B DONE / rejected**: original 153053642 V1 had −0.482 percentage points in grouped TRAIN BA; no independent/official gain. Do not relaunch.
+- **22C UNRESOLVED**: 153062468 V1; [today's distinct output read](https://github.com/kolihhan/name-kaggle/actions/runs/50514864309/job/155866984417) used the daily slot and was denied. Preserve original, no retry or new Save.
+- **17/18/20 BLOCKED**: require independent aligned full-18 inputs as described below. **14 engineering fixture only**: not a launch candidate in this round. None of these are READY.
+- Round `NTL-20261220-0600`, task `6b1447d5cd4c8191bf4d4665da20036b`, input HEAD `4a70eaf883714b262104047364e9ed29cc8a5119`, checked `2026-12-19T21:56:06.023Z`, exact start UNKNOWN. **BLOCKED**, launch target unmet. [All workflows created on 12/20 MYT](https://github.com/kolihhan/name-kaggle/actions?query=created%3A2026-12-19T16%3A00%3A00Z..2026-12-20T15%3A59%3A59Z): one visible 22C read, GitHub queued/in-progress 0/0, Kaggle native occupancy/free quota UNKNOWN. No new experiment, valid conclusion, technical failure, submission or GPU allocation in this round. Historical official score .752 (#60037620), not re-read. Require specific new admissible evidence before reopening; no extra owner request.
+
 ## 2026-12-20 · 04:00 MYT — Dot V2, full-repository Actions census
 
 - Round `NTL-20261220-0400`, task `6b1447d5cd4c8191bf4d4665da20036b`, input HEAD `3b82e92c3822473bb6ea301118768362e2e21806`, evidence checkpoint `2026-12-19T20:04:48.495Z`; exact start UNKNOWN. **BLOCKED** (launch target unmet). This is a census, not a new experiment.
