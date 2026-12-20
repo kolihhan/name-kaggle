@@ -1,0 +1,76 @@
+name: NTL-33C exact public candidate version and asset overlap
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl33c-public-version-assets.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Repo-wide no-overlap check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read metadata from actual documented GetKernel response; no execution
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          python -u - <<'PY'
+          from kaggle import api
+          from kaggle.api.kaggle_api_extended import ApiGetKernelRequest
+          import json, hashlib, re
+          candidates={
+              "kozykappa/lb-0-755-ntl-kimi-probe-calibration-qwen-27b":"8d79455a23201898eec7e031fe09f80516b7ec6935a43c92a62f2a7a27ad4d96",
+              "wellkilo/lb-0-755-name-that-llm-cross-family-atlas":"d8ae1428c3377b41a71858c986aa71f54c3b3d5bbb969466617decb83d222be8"}
+          safe=lambda v: v if type(v) in (int,float,bool) or isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9 ._:/+-]{1,160}",v) else None
+          assets={}
+          for ref,sha in candidates.items():
+              a,b=ref.split("/")
+              req=ApiGetKernelRequest()
+              req.user_name=a
+              req.kernel_slug=b
+              try:
+                  with api.build_kaggle_client() as client:
+                      response=client.kernels.kernels_api_client.get_kernel(req)
+              except Exception as exc:
+                  print("get_failed="+json.dumps({"ref":ref,"type":type(exc).__name__,"status":getattr(getattr(exc,"response",None),"status_code",None)}))
+                  continue
+              m=response.metadata
+              blob=response.blob
+              if getattr(m,"ref",None)!=ref or getattr(m,"is_private",True):
+                  print("identity_not_verified="+ref)
+                  continue
+              actual=hashlib.sha256(blob.source.encode("utf-8")).hexdigest()
+              result={"ref":ref,"sha256":actual,"hash_matches_prior":actual==sha}
+              for obj,prefix in [(m,"meta"),(blob,"blob"),(response,"response")]:
+                  keys=[k for k in dir(obj) if not k.startswith("_") and re.search(r"version|script_id|kernel_id|license|score|medal|public|last_run|id$",k,re.I)]
+                  result[prefix+"_fields"]=keys
+                  result[prefix+"_values"]={k:safe(getattr(obj,k,None)) for k in keys if safe(getattr(obj,k,None)) is not None}
+              by_type={}
+              for k in ("model_data_sources","dataset_data_sources","kernel_data_sources","competition_data_sources"):
+                  by_type[k]=sorted({v for v in getattr(m,k,[]) if isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9._/-]{1,180}",v)})
+              # identities only, no datasets/weights/outputs opened or copied
+              assets[ref]=by_type
+              result["source_identities"]=by_type
+              print("SOURCE_META "+json.dumps(result,allow_nan=False))
+          if len(assets)==2:
+              x,y=assets.values()
+              overlap={}
+              for k in x:
+                  a,b=set(x[k]),set(y[k])
+                  overlap[k]={"intersection":len(a&b),"union":len(a|b),"only_first":sorted(a-b),"only_second":sorted(b-a)}
+              print("ASSET_OVERLAP "+json.dumps(overlap))
+          print("STATIC_ONLY no private notebook, submission, GPU or third-party code execution")
+          PY
