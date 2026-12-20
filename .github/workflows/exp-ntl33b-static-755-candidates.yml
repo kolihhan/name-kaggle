@@ -1,0 +1,73 @@
+name: NTL-33B static qualification two .755 public candidates
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl33b-static-755-candidates.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - name: No simultaneous repo Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Pull exact original source only; never execute third-party code
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import ast, hashlib, json, pathlib, re, subprocess, tempfile
+          candidates=('kozykappa/lb-0-755-ntl-kimi-probe-calibration-qwen-27b','wellkilo/lb-0-755-name-that-llm-cross-family-atlas')
+          for ref in candidates:
+              with tempfile.TemporaryDirectory() as target:
+                  p=subprocess.run(['kaggle','kernels','pull',ref,'-m','-p',target],capture_output=True,text=True,timeout=90)
+                  if p.returncode:
+                      print('NTL33B_RESULT '+json.dumps({'ref':ref,'status':'PULL_FAILED'})); continue
+                  files=list(pathlib.Path(target).iterdir())
+                  meta=[x for x in files if x.name=='kernel-metadata.json']
+                  sources=[x for x in files if x.suffix in ('.py','.ipynb')]
+                  if len(meta)!=1 or len(sources)!=1 or sources[0].stat().st_size>2_000_000 or meta[0].stat().st_size>200_000:
+                      print('NTL33B_RESULT '+json.dumps({'ref':ref,'status':'UNEXPECTED_FILES'})); continue
+                  metadata=json.loads(meta[0].read_text())
+                  content=sources[0].read_bytes()
+                  if sources[0].suffix=='.ipynb':
+                      notebook=json.loads(content)
+                      cells=[''.join(c['source']) if isinstance(c['source'],list) else c['source'] for c in notebook.get('cells',[]) if c.get('cell_type')=='code']
+                  else: cells=[content.decode()]
+                  parsed=0; names=set()
+                  for cell in cells:
+                      try:
+                          tree=ast.parse(cell)
+                          parsed+=1
+                          for node in ast.walk(tree):
+                              if isinstance(node,(ast.FunctionDef,ast.ClassDef)): names.add(node.name)
+                      except SyntaxError: pass
+                  text='\n'.join(cells)
+                  indicators={k:bool(re.search(v,text,re.I)) for k,v in {
+                      'Kimi':r'kimi','Qwen':r'qwen','ATLAS':r'atlas','probability':r'probabilit|logit','calibration':r'calibrat','family_pair':r'family|sibling','training':r'fit\(|trainer|train\(','prediction':r'submission\.parquet|predict\('}.items()}
+                  result={'ref':ref,'status':'STATIC_PARSED','sha256':hashlib.sha256(content).hexdigest(),'bytes':len(content),
+                          'cells':len(cells),'ast_parsed':parsed,'indicators':indicators,
+                          'relevant_symbols':sorted(n for n in names if re.search(r'calibr|atlas|kimi|family|blend|score|predict|gate',n,re.I))[:40],
+                          'meta_keys':sorted(metadata),'version':metadata.get('versionNumber') or metadata.get('version_number'),
+                          'license':metadata.get('license') or metadata.get('licenseName'),
+                          'internet':metadata.get('enable_internet'),
+                          'model_sources_count':len(metadata.get('model_sources') or []),'dataset_sources_count':len(metadata.get('dataset_sources') or []),
+                          'kernel_sources_count':len(metadata.get('kernel_sources') or []),'score_verified':False,
+                          'source_executed':False}
+                  print('NTL33B_RESULT '+json.dumps(result,ensure_ascii=False))
+          PY
