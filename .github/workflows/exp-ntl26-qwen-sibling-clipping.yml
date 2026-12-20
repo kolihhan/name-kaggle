@@ -1,0 +1,187 @@
+# Pre-registration: fixed prompt IDs across both models; see the code below.
+# Score stripped responses conditional only on the same constant prefix, no original prompt in attribution.
+# Single variable: aggregate raw per-token log-P difference vs the same difference clipped at +/-2 nats.
+# Continue only if >=14 paired prompts, >=3 per domain, >=2 net rescues, improvement in >=2 domains.
+# Mechanism diagnostic on two accessible Qwen checkpoints, not Kaggle data or an official NTL model/score.
+name: NTL-26 matched Qwen sibling likelihood clipping (free CPU)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl26-qwen-sibling-clipping.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Install pinned public CPU runtime
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0'
+          python -m pip install --quiet --disable-pip-version-check 'transformers==4.51.3' 'safetensors==0.5.3' 'huggingface-hub==0.30.2'
+      - name: Run paired text-only likelihood ablation
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/ntl26-hf"
+          cat > "$RUNNER_TEMP/ntl26.py" <<'PY'
+          import hashlib, json, time
+          import torch
+          from transformers import AutoModelForCausalLM, AutoTokenizer
+          
+          REVISIONS = (
+              ("Qwen/Qwen2.5-0.5B", "060db6499f32faf8b98477b0a26969ef7d8b9987"),
+              ("Qwen/Qwen2.5-0.5B-Instruct", "2b01de6d1108f9b2b5e46a726aa678a359b6c03b"),
+          )
+          GROUPS = {
+              "explain": ("Explain why a clear ice cube looks different from crushed ice.",
+                          "Explain why a box kite is easier to see than a thin line.",
+                          "Explain how a kitchen timer helps pace several small chores.",
+                          "Explain why a fresh notebook opens less flat than an old one."),
+              "narrate": ("Write a short scene about a baker waiting out a rainstorm.",
+                          "Write a short scene where two neighbors trade flower pots.",
+                          "Write a short scene about a map discovered inside a library book.",
+                          "Write a short scene about lost gloves at a bus terminal."),
+              "compare": ("Compare a wall calendar with a pocket planner.",
+                          "Compare a wooden spoon with a silicone spatula for stirring batter.",
+                          "Compare buying a houseplant with growing it from a cutting.",
+                          "Compare a paper map with a handheld compass for a short walk."),
+              "plan": ("Suggest a simple indoor plan for an afternoon at a power-free cabin.",
+                       "Plan three useful steps to organize an overcrowded desk.",
+                       "Suggest a route for a museum visitor with only half an hour.",
+                       "Plan three steps to check whether a board game has all its pieces."),
+          }
+          PROMPTS = [(group,p) for group,items in GROUPS.items() for p in items]
+          MAX_NEW = 28
+          CLIP = 2.0
+          
+          def voting(scores):
+              m = scores.mean(-1).item()
+              return 0 if m > 1e-8 else 1 if m < -1e-8 else -1
+          
+          def main():
+              torch.set_num_threads(4)
+              torch.set_num_interop_threads(1)
+              torch.manual_seed(0)
+              t0 = time.monotonic()
+              assert voting(torch.tensor([8.0, -1.0, -1.5])) == 0
+              assert voting(torch.tensor([8.0, -1.0, -1.5]).clamp(-CLIP, CLIP)) == 1
+              tk = [AutoTokenizer.from_pretrained(n, revision=r, trust_remote_code=False) for n,r in REVISIONS]
+              tok = tk[0]
+              assert tok.get_vocab() == tk[1].get_vocab()
+              def ids(text):
+                  a = tok.encode(text, add_special_tokens=False)
+                  assert a == tk[1].encode(text, add_special_tokens=False)
+                  return a
+              # Identical, manually frozen chat serialization for both generation models.
+              prefixes = [ids("<|im_start|>user\n" + p + "<|im_end|>\n<|im_start|>assistant\n")
+                          for _,p in PROMPTS]
+              assert len(set(tuple(x) for x in prefixes)) == len(PROMPTS)
+              prompt_sha = hashlib.sha256(json.dumps(prefixes, separators=(",",":")).encode()).hexdigest()
+              print("ntl26_prompt_sha=" + prompt_sha, flush=True)
+              models = []
+              for tag,(name,rev) in enumerate(REVISIONS):
+                  model = AutoModelForCausalLM.from_pretrained(name, revision=rev, trust_remote_code=False,
+                             use_safetensors=True, torch_dtype=torch.float32).eval()
+                  models.append(model)
+                  print(f"ntl26_model_ready={tag} {rev}", flush=True)
+              stop = [tok.convert_tokens_to_ids(x) for x in ("<|endoftext|>", "<|im_end|>")]
+              assert len(set(stop)) == 2
+              suffixes = []
+              with torch.inference_mode():
+                  for model in models:
+                      output = []
+                      for pos in range(0, len(prefixes), 4):
+                          chunk = prefixes[pos:pos+4]
+                          width = max(map(len,chunk))
+                          padded = torch.full((len(chunk), width), stop[0], dtype=torch.long)
+                          mask = torch.zeros_like(padded)
+                          for i,seq in enumerate(chunk):
+                              padded[i,-len(seq):] = torch.tensor(seq)
+                              mask[i,-len(seq):] = 1
+                          gen = model.generate(input_ids=padded, attention_mask=mask,
+                                 max_new_tokens=MAX_NEW, min_new_tokens=12, do_sample=False,
+                                 temperature=None, top_p=None, top_k=None, repetition_penalty=1.0,
+                                 eos_token_id=stop, pad_token_id=stop[0], use_cache=True)
+                          for out in gen[:,width:].tolist():
+                              tr = next((k for k,x in enumerate(out) if x in stop),len(out))
+                              # Strip outer whitespace and never feed request or metadata into classifier.
+                              response = tok.decode(out[:tr], skip_special_tokens=True,
+                                                      clean_up_tokenization_spaces=False).strip()
+                              output.append(ids(response))
+                      suffixes.append(output)
+                  anchor = ids("Text:\n")
+                  assert anchor
+                  def logps(model, response):
+                      sequence = torch.tensor([anchor+response])
+                      spread = model(input_ids=sequence, use_cache=False).logits[0,len(anchor)-1:-1]
+                      row = spread.log_softmax(-1).gather(1,torch.tensor(response).view(-1,1)).squeeze(-1)
+                      assert len(row) == len(response) and torch.isfinite(row).all()
+                      return row
+                  counts = {g:dict(pairs=0,raw=0,clip=0,rescues=0,regressions=0,saturated=0,tokens=0) for g in GROUPS}
+                  labels = [dict(n=0,raw=0,clip=0),dict(n=0,raw=0,clip=0)]
+                  empty = same_text = 0
+                  changes = []
+                  for i,(g,_) in enumerate(PROMPTS):
+                      a,b = suffixes[0][i],suffixes[1][i]
+                      if min(len(a),len(b)) < 4:
+                          empty += 1
+                          continue
+                      same_text += int(a==b)
+                      row = counts[g]
+                      row["pairs"] += 1
+                      paired = 0
+                      for label,response in enumerate((a,b)):
+                          d = logps(models[0],response) - logps(models[1],response)
+                          raw,clip = voting(d)==label,voting(d.clamp(-CLIP,CLIP))==label
+                          row["raw"] += raw
+                          row["clip"] += clip
+                          row["rescues"] += int(clip and not raw)
+                          row["regressions"] += int(raw and not clip)
+                          row["saturated"] += int((d.abs()>CLIP).sum())
+                          row["tokens"] += len(d)
+                          for k,val in (("n",1),("raw",raw),("clip",clip)):
+                              labels[label][k] += val
+                          paired += int(clip)-int(raw)
+                      changes.append(paired)
+                  assert len(changes) + empty == len(PROMPTS)
+                  result = dict(pairs=len(changes),excluded_short_pairs=empty,identical_text_pairs=same_text,
+                                groups=counts,labels=labels,clip_nats=CLIP,
+                                pair_delta_counts={str(d):changes.count(d) for d in (-2,-1,0,1,2)},
+                                seconds=round(time.monotonic()-t0,3))
+                  if len(changes)<14 or min(x["pairs"] for x in counts.values())<3:
+                      result["decision"]="INSUFFICIENT"
+                  else:
+                      d = sum(changes)
+                      result["raw_BA"] = sum(x["raw"]/x["n"] for x in labels) / 2
+                      result["clip_BA"] = sum(x["clip"]/x["n"] for x in labels) / 2
+                      result["decision"]="REPLICATE_DIFFERENT_SIBLINGS" if d >= 2 and sum(
+                               x["clip"]>x["raw"] for x in counts.values())>=2 else "DO_NOT_PROMOTE"
+                  print("NTL26_RESULT " + json.dumps(result,sort_keys=True),flush=True)
+          
+          if __name__ == "__main__":
+              main()
+          PY
+          python -m py_compile "$RUNNER_TEMP/ntl26.py"
+          timeout 540s python -u "$RUNNER_TEMP/ntl26.py"
+      - name: Remove temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ntl26.py" "$RUNNER_TEMP/ntl26-hf"
