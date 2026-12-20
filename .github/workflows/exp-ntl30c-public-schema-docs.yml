@@ -1,0 +1,99 @@
+# Public metadata only; no credentials, data archive, raw responses, training or submission.
+name: NTL-30C publisher schema and docs qualification
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl30c-public-schema-docs.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Inspect publisher documentation without reading data rows
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import json, re, subprocess, io, zipfile, hashlib
+          from urllib.parse import quote
+          ref="cosmorin/name-that-llm-audited-external-response-sample"
+          base="https://www.kaggle.com/api/v1/datasets/"
+          def get(url, cap=500000):
+              r=subprocess.run(["curl","--disable","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error","--location","--max-time","30","--max-filesize",str(cap),url],capture_output=True)
+              if r.returncode: raise RuntimeError("public_metadata_fetch_failed")
+              assert len(r.stdout)<=cap
+              return r.stdout
+          j=json.loads(get(base+"view/"+ref,1000000))
+          assert j.get("ref")==ref and j.get("currentVersionNumber",j.get("versionNumber"))==5 and not j.get("isPrivate",False)
+          lic=j.get("licenseName") or j.get("license") or j.get("licence")
+          assert isinstance(lic,str) and ("CC BY 4.0" in lic or "Attribution 4.0 International" in lic)
+          # Only publisher's metadata and schema/docs, not data rows or archive.
+          ident=re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+          file_pattern=re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,120}\.(?:csv|md|txt|json)$",re.I)
+          role=re.compile(r"model|label|source|prompt|answer|response|license|licence|join|provenance|identifier|(?:^|_)id(?:_|$)",re.I)
+          safe_doc=re.compile(r"^(?:readme|data[_ -]?dictionary|schema|dataset[_ -]?description|documentation|license|licence|provenance[_ -]?notes)(?:[-_a-z0-9]*)\.(?:md|txt|json)$",re.I)
+          fields=set(); candidates=set(); docs=set()
+          def inspect(obj, key=""):
+              if isinstance(obj, dict):
+                  for k,v in obj.items():
+                      if isinstance(k,str) and ident.fullmatch(k) and role.search(k): fields.add(k)
+                      if k.lower() in ("name","filename","filepath","path","relativeurl") and isinstance(v,str) and file_pattern.fullmatch(v) and ".." not in v.split("/"):
+                          candidates.add(v)
+                      if k.lower() in ("name","column","field","key") and isinstance(v,str) and ident.fullmatch(v) and role.search(v): fields.add(v)
+                      inspect(v,k)
+              elif isinstance(obj,list):
+                  for v in obj[:1000]: inspect(v,key)
+              elif isinstance(obj,str) and key.lower() in ("description","datasetdescription","subtitle","columnname"):
+                  fields.update(t for t in re.findall(r"\b[A-Za-z][A-Za-z0-9_]{0,63}\b",obj) if "_" in t and role.search(t))
+          inspect(j)
+          print("metadata_keys="+json.dumps(sorted(k for k in j if ident.fullmatch(k))))
+          if not candidates:
+              try: inspect(json.loads(get(base+"list/"+ref+"?datasetVersionNumber=5")))
+              except (RuntimeError,ValueError): print("public_file_list_unavailable")
+          print("public_file_names="+json.dumps(sorted(candidates)))
+          print("metadata_schema_tokens="+json.dumps(sorted(fields)))
+          for name in sorted(candidates):
+              if "/" in name or not safe_doc.fullmatch(name): continue
+              # No ambiguous data, prediction or hidden/test file names.
+              if re.search(r"test|hidden|submission|predict|oof",name,re.I): continue
+              try:
+                  data=get(base+"download/"+ref+"/"+quote(name,safe="")+"?datasetVersionNumber=5",100000)
+                  if data.startswith(b"PK"):
+                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                          info=z.infolist()
+                          assert len(info)==1 and info[0].filename==name and info[0].file_size<=100000
+                          data=z.read(info[0])
+                  txt=data.decode("utf-8-sig")
+                  assert len(txt)<=100000 and not txt.lstrip().lower().startswith(("<html","<!doctype"))
+                  # Documentation evidence only: code-style tokens on schema or mapping lines.
+                  tokens=set()
+                  for line in txt.splitlines():
+                      if role.search(line):
+                          tokens.update(t for t in re.findall(r"\b[A-Za-z][A-Za-z0-9_]{0,63}\b",line) if "_" in t and role.search(t))
+                  if name.endswith(".json"):
+                      obj=json.loads(txt)
+                      if not isinstance(obj,dict): raise ValueError("document_not_object")
+                      inspect(obj)
+                  fields.update(tokens)
+                  docs.add(name)
+                  print(json.dumps(dict(document=name,sha256=hashlib.sha256(data).hexdigest(),schema_tokens=sorted(tokens)),allow_nan=False))
+              except (RuntimeError,ValueError,UnicodeError,AssertionError,zipfile.BadZipFile):
+                  print("documentation_unavailable="+name)
+          print(json.dumps(dict(docs_read=len(docs),schema_tokens=sorted(fields),decision="review_explicit_mapping_before_data_access" if docs or fields else "no_mapping_evidence_stop")))
+          PY
