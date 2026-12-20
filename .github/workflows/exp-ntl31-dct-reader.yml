@@ -1,0 +1,128 @@
+# Independent answer-only DC-vs-DC+AC mechanism test, no competition data, secrets, GPU or submission.
+name: NTL-31 token trajectory attribution test (CPU)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl31-dct-reader.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Install pinned public CPU runtime
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0'
+          python -m pip install --quiet --disable-pip-version-check 'transformers==4.51.3' 'safetensors==0.5.3' 'huggingface-hub==0.30.2' 'scipy==1.15.3' 'scikit-learn==1.6.1'
+      - name: Compare mean pooling to low-frequency token trajectory
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/ntl31-hf"
+          cat > "$RUNNER_TEMP/ntl31.py" <<'PY'
+          import gc, hashlib, json, time
+          import numpy as np
+          import torch
+          from scipy.fft import dct
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler, normalize
+          from huggingface_hub import HfApi
+          from transformers import AutoTokenizer, AutoModelForCausalLM, AutoModel
+          torch.set_num_threads(4)
+          torch.set_num_interop_threads(1)
+          t0=time.monotonic()
+          FAMILIES=[
+          [("EleutherAI/pythia-160m","main"),("EleutherAI/pythia-410m","main")],
+          [("HuggingFaceTB/SmolLM2-135M","93efa2f097d58c2a74874c7e644dbc9b0cee75a2"),("HuggingFaceTB/SmolLM2-135M-Instruct","12fd25f77366fa6b3b4b768ec3050bf629380bac")]]
+          PROXY=("Qwen/Qwen2.5-0.5B","060db6499f32faf8b98477b0a26969ef7d8b9987")
+          groups={
+          "explain":["Why does bread become firm overnight?","How does a bicycle bell make sound?","Why do stones near a stream become smooth?","Describe how a paper fan cools a person.","Explain how a pulley changes direction of force.","Why does a cup of tea cool faster on a saucer?"],
+          "compare":["Compare two ways to keep pencils tidy.","Compare walking in a park and walking on a track.","Compare using a notebook and a digital calendar.","Compare dried and fresh herbs in soup.","Compare handwashing and soaking a cloth.","Compare two ways to teach someone a board game."],
+          "narrate":["Write a scene about a forgotten umbrella on a bus.","Describe a surprise visitor at a rural bakery.","Write a scene where a gardener finds a broken pot.","Describe a quiet moment in a crowded library.","Tell a very short story about a misplaced ticket.","Write a scene about a lamp glowing during rain."],
+          "plan":["Plan a half-hour lesson about paper folding.","Plan a simple picnic for four friends.","Plan how to sort a drawer of cables.","Plan a weekend visit to a small museum.","Plan a routine for watering herbs in summer.","Plan how to reorganize a shared bookshelf."]}
+          keys=[(g,p) for g,ps in groups.items() for p in ps]
+          def freeze(spec):
+              name, rev=spec
+              info=HfApi().model_info(name,revision=rev,token=False)
+              assert info.id==name and info.sha and len(info.sha)==40
+              assert "license:apache-2.0" in info.tags, "model license not confirmed"
+              assert any(f.rfilename.endswith(".safetensors") for f in info.siblings)
+              return name,info.sha
+          specs=[[freeze(s) for s in f] for f in FAMILIES]
+          proxy=freeze(PROXY)
+          print("pinned_models="+json.dumps({"families":specs,"proxy":proxy}),flush=True)
+          def generated(f):
+              tokens=[AutoTokenizer.from_pretrained(n,revision=r,trust_remote_code=False,token=False) for n,r in f]
+              strings=["Task: "+p+"\nAnswer:" for _,p in keys]
+              token_lists=[[tk.encode(s,add_special_tokens=False) for s in strings] for tk in tokens]
+              assert token_lists[0]==token_lists[1] and len({tuple(x) for x in token_lists[0]})==24
+              arms=[]
+              for (name,rev),tk,ids in zip(f,tokens,token_lists):
+                  mdl=AutoModelForCausalLM.from_pretrained(name,revision=rev,trust_remote_code=False,use_safetensors=True,token=False).eval()
+                  out=[]
+                  with torch.inference_mode():
+                      for v in ids:
+                          x=torch.tensor([v])
+                          y=mdl.generate(input_ids=x, attention_mask=torch.ones_like(x),do_sample=False,max_new_tokens=48,min_new_tokens=48,pad_token_id=tk.eos_token_id)
+                          out.append(tk.decode(y[0,len(v):],skip_special_tokens=True).strip())
+                  arms.append(out)
+                  del mdl
+                  gc.collect()
+              assert all(all(len(s)>=20 for s in arm) for arm in arms) and all(a!=b for a,b in zip(*arms))
+              return [s for pair in zip(*arms) for s in pair]
+          texts=[generated(f) for f in specs]
+          name,rev=proxy
+          tk=AutoTokenizer.from_pretrained(name,revision=rev,trust_remote_code=False,token=False)
+          reader=AutoModel.from_pretrained(name,revision=rev,trust_remote_code=False,use_safetensors=True,token=False).eval()
+          def features(rows):
+              dc,ac=[],[]
+              with torch.inference_mode():
+                  for s in rows:
+                      x=tk(s,add_special_tokens=False,return_tensors="pt")
+                      assert x["input_ids"].shape[1]>=4
+                      a=reader(**x,output_hidden_states=True,use_cache=False).hidden_states[len(reader.layers)//2][0].float().numpy()
+                      # Normalized orthonormal DCT: DC equals arithmetic mean; AC preserves position-dependent signal.
+                      z=dct(a,axis=0,type=2,norm="ortho")[:4]/np.sqrt(len(a))
+                      assert z.shape[0]==4 and np.isfinite(z).all() and np.allclose(z[0],a.mean(axis=0),atol=1e-4)
+                      dc.append(z[0]); ac.append(z.reshape(-1))
+              return np.array(dc),np.array(ac)
+          def classify(x,y,train,test):
+              sc=StandardScaler().fit(x[train])
+              tr=normalize(sc.transform(x[train])); te=normalize(sc.transform(x[test]))
+              return LogisticRegression(C=1.0,solver="liblinear",max_iter=500,random_state=0).fit(tr,y[train]).predict(te)
+          y=np.tile([0,1],len(keys)); result={}
+          for i,rows in enumerate(texts):
+              a,b=features(rows); summary={}
+              for g in groups:
+                  test=np.array([key[0]==g for key in keys for _ in range(2)]); train=~test
+                  assert test.sum()==12 and train.sum()==36
+                  ca=classify(a,y,train,test)==y[test]; cb=classify(b,y,train,test)==y[test]
+                  summary[g]={"n":12,"mean_correct":int(ca.sum()),"dct_correct":int(cb.sum()),"rescues":int((~ca&cb).sum()),"regressions":int((ca&~cb).sum())}
+              ma=sum(x["mean_correct"] for x in summary.values()); mb=sum(x["dct_correct"] for x in summary.values())
+              result[str(i)]={"mean_correct":ma,"dct_correct":mb,"by_genre":summary,"keep":bool(mb>=34 and mb-ma>=4 and sum(x["dct_correct"]>x["mean_correct"] for x in summary.values())>=3)}
+          print("NTL31_RESULT "+json.dumps({"pairs_per_family":24,"prompt_sha":hashlib.sha256(json.dumps(keys).encode()).hexdigest(),"proxy_revision":rev,"results":result,"decision":"REPLICATE_EXTERNAL" if all(x["keep"] for x in result.values()) else "STOP_EXACT_RECIPE","seconds":round(time.monotonic()-t0,3)},sort_keys=True),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/ntl31.py"
+          timeout 900s python -u "$RUNNER_TEMP/ntl31.py"
+      - name: Remove temporary cache and generated text
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ntl31.py" "$RUNNER_TEMP/ntl31-hf"
