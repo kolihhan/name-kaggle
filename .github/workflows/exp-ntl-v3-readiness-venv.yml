@@ -1,0 +1,86 @@
+name: NTL V3 readiness and quota via explicit venv, read only
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl-v3-readiness-venv.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  read:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check whole repository is idle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - run: |
+          python -m venv "$RUNNER_TEMP/ntl-read"
+          "$RUNNER_TEMP/ntl-read/bin/python" -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check quota, owned catalog and known score, without any Kaggle write
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          export PATH="$RUNNER_TEMP/ntl-read/bin:$PATH"
+          "$RUNNER_TEMP/ntl-read/bin/python" -I -u - <<'PY'
+          import csv, io, json, math, re, subprocess
+          from datetime import datetime, timedelta, timezone
+          from kaggle import api
+          def cli(*args):
+              p = subprocess.run(['kaggle', *args], capture_output=True, text=True, timeout=25)
+              if p.returncode:
+                  raise RuntimeError('cli query failed')
+              return p.stdout
+          try:
+              now = datetime.now(timezone.utc)
+              q = api.quota_view().gpu_quota
+              assert q is not None and q.is_pay_to_scale_enabled is False
+              assert q.total_time_allowed is not None and q.time_used is not None
+              gpu = [x for x in json.loads(cli('quota','--format','json')) if x.get('resource') == 'GPU']
+              assert len(gpu) == 1
+              reset = datetime.fromisoformat(gpu[0]['refreshAt'].replace('Z','+00:00'))
+              assert reset > now
+              free = (q.total_time_allowed - q.time_used).total_seconds()/60
+              reserved = None if q.time_reserved is None else q.time_reserved.total_seconds()/60
+              assert math.isfinite(free) and free >= 0
+              days = max(1, math.ceil((reset-now).total_seconds()/86400))
+              print('quota='+json.dumps(dict(checked=now.isoformat(), reset=reset.isoformat(), remaining_min=round(free,3), daily_min=round(free/days,3), reserved_min=reserved, paid_scaling=False)), flush=True)
+              ledger = list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+              prior = [r for r in ledger if r.get('ref') == '60037620']
+              assert len(prior) == 1
+              status = str(prior[0]['status']).rsplit('.',1)[-1].upper()
+              score = str(prior[0].get('publicScore') or '')
+              assert re.fullmatch(r'[A-Z_]+',status) and re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',score)
+              day = now.astimezone(timezone(timedelta(hours=8))).date()
+              def local_date(s):
+                  t = datetime.fromisoformat(s.replace('Z','+00:00'))
+                  return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone(timezone(timedelta(hours=8))).date()
+              print('official_60037620='+status+' public='+score+' myt_day_count='+str(sum(local_date(row['date']) == day for row in ledger)), flush=True)
+              states, tokens, page = [], set(), None
+              terminal = {'COMPLETE','COMPLETED','SUCCESS','SUCCEEDED','ERROR','FAILED','CANCELED','CANCELLED','CANCEL_ACKNOWLEDGED'}
+              for _ in range(12):
+                  result = api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=page,page_size=50)
+                  for row in result.kernels or []:
+                      raw = json.loads(row.to_json())
+                      v = raw.get('status') or raw.get('runStatus')
+                      states.append(str(v).rsplit('.',1)[-1].upper() if v else 'UNKNOWN')
+                  page = getattr(result,'next_page_token',None)
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('owned catalog incomplete')
+              print('owned_catalog='+json.dumps(dict(total=len(states), terminal=sum(x in terminal for x in states), unknown=states.count('UNKNOWN'), active=sum(x in {'PENDING','QUEUED','RUNNING','INITIALIZING'} for x in states))), flush=True)
+          except Exception as exc:
+              code = getattr(exc,'code',None) or getattr(getattr(exc,'response',None),'status_code',None)
+              print('read_only_preflight_incomplete http='+str(code if type(code) is int else 'UNKNOWN'), flush=True)
+              raise SystemExit(2) from None
+          PY
