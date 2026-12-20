@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   read:
-    if: github.run_number == 1 && github.run_attempt == 1
+    if: github.run_number == 2 && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -23,15 +23,12 @@ jobs:
             ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
             for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
           done
-      - run: |
-          python -m venv "$RUNNER_TEMP/ntl-read"
-          "$RUNNER_TEMP/ntl-read/bin/python" -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 six==1.17.0
       - name: Check quota, owned catalog and known score, without any Kaggle write
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          export PATH="$RUNNER_TEMP/ntl-read/bin:$PATH"
-          "$RUNNER_TEMP/ntl-read/bin/python" -I -u - <<'PY'
+          python -u - <<'PY'
           import csv, io, json, math, re, subprocess
           from datetime import datetime, timedelta, timezone
           from kaggle import api
