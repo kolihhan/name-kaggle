@@ -1,0 +1,73 @@
+# Follow exact publisher filenames discovered by NTL-30C; no archive, data rows, credentials or submission.
+name: NTL-30D exact publisher card and manifest schema
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl30d-publisher-card.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Read only exact publisher documentation metadata
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import re, json, subprocess, io, zipfile, hashlib
+          base="https://www.kaggle.com/api/v1/datasets/download/cosmorin/name-that-llm-audited-external-response-sample/"
+          def get(name):
+              r=subprocess.run(["curl","--disable","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error","--location","--max-time","30","--max-filesize","150000",base+name+"?datasetVersionNumber=5"],capture_output=True,check=True)
+              data=r.stdout
+              assert len(data)<=150000
+              if data.startswith(b"PK"):
+                  with zipfile.ZipFile(io.BytesIO(data)) as z:
+                      info=z.infolist()
+                      assert len(info)==1 and info[0].filename==name and info[0].file_size<=150000
+                      data=z.read(info[0])
+              return data
+          card=get("DATASET_CARD.md")
+          txt=card.decode("utf-8-sig")
+          assert not txt.lstrip().lower().startswith(("<html","<!doctype"))
+          role=re.compile(r"model|label|source|prompt|response|license|join|provenance|attribution|(?:^|_)id(?:_|$)",re.I)
+          token=re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+          # Only return publisher schema names and short schema descriptions; no examples or raw rows.
+          def ids(s):
+              return sorted(set(t for t in re.findall(r"\b[A-Za-z][A-Za-z0-9_]{0,63}\b",s) if "_" in t and role.search(t)))
+          print("card_sha256="+hashlib.sha256(card).hexdigest())
+          print("card_schema_tokens="+json.dumps(ids(txt)))
+          for l in txt.splitlines():
+              # Restrict output to field-name tuples, not arbitrary text.
+              if role.search(l) and ("|" in l or "\x60" in l or ":" in l):
+                  t=ids(l)
+                  if t: print("documented_field_group="+json.dumps(t))
+          m=get("manifest.json")
+          obj=json.loads(m)
+          assert isinstance(obj,dict),"manifest_not_metadata_object"
+          print("manifest_sha256="+hashlib.sha256(m).hexdigest())
+          print("manifest_top_level_keys="+json.dumps(sorted(k for k in obj if token.fullmatch(k))))
+          # No values, lists of records, label names or response text. Only schema sections.
+          for k,v in obj.items():
+              if re.search(r"schema|column|field|mapping|join",k,re.I):
+                  if isinstance(v,dict):
+                      print("manifest_schema_keys="+json.dumps(sorted(x for x in v if token.fullmatch(x) and role.search(x))))
+                  elif isinstance(v,list) and all(isinstance(x,str) and token.fullmatch(x) for x in v) and len(v)<=128:
+                      print("manifest_schema_fields="+json.dumps(sorted(x for x in v if role.search(x))))
+          print("decision=review_documented_mapping_no_data_rows_read")
+          PY
