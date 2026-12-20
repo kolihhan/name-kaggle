@@ -1,0 +1,111 @@
+# Test whether the NTL-27 style baseline transfers across generators. Models, authored prompts and thresholds pinned; no raw outputs, Kaggle inputs or secrets.
+name: NTL-28 matched family-transfer style test (CPU)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl28-style-cross-family.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Install pinned public CPU runtime
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0'
+          python -m pip install --quiet --disable-pip-version-check 'transformers==4.51.3' 'safetensors==0.5.3' 'huggingface-hub==0.30.2'
+      - name: Test style transfer across matched public families
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/ntl28-hf"
+          cat > "$RUNNER_TEMP/ntl28.py" <<'PY'
+          import hashlib, json, math, re, time
+          import torch
+          from transformers import AutoModelForCausalLM, AutoTokenizer
+          
+          FAMILIES=(
+            (("Qwen/Qwen2.5-0.5B","060db6499f32faf8b98477b0a26969ef7d8b9987"),
+             ("Qwen/Qwen2.5-0.5B-Instruct","2b01de6d1108f9b2b5e46a726aa678a359b6c03b")),
+            (("HuggingFaceTB/SmolLM2-135M","93efa2f097d58c2a74874c7e644dbc9b0cee75a2"),
+             ("HuggingFaceTB/SmolLM2-135M-Instruct","12fd25f77366fa6b3b4b768ec3050bf629380bac")))
+          GROUPS={
+          "explain":["Explain why a wet towel feels colder than a dry towel.","Explain how a seed casing protects a seed.","Explain what makes foam disappear from a drink.","Explain why clean glasses look brighter near a window."],
+          "compare":["Compare two ways to carry lunch without spills.","Compare linen and cotton for a kitchen cloth.","Compare learning piano alone and with a teacher.","Compare outdoor and indoor shoe storage."],
+          "narrate":["Write a short scene about a watch left on a fence.","Write a short scene about a soft noise beside an empty pond.","Write a short scene where a cyclist stops to return a scarf.","Write a short scene about switching seats in a concert hall."],
+          "plan":["Plan a quiet evening at a busy train station.","Plan how to label twelve identical drawers.","Plan a simple way to water six plants on a weekend away.","Plan a short lesson about reading a recipe."]}
+          KEYS=[(g,p) for g,ss in GROUPS.items() for p in ss]
+          def style(s):
+              w=re.findall(r"\w+",s.lower())
+              return [math.log1p(len(s)),math.log1p(len(w)),sum(ch in ".,!?:;-()" for ch in s)/len(s),sum(ch.isupper() for ch in s)/len(s),len(set(w))/max(1,len(w))]
+          def gen(f):
+              toks=[AutoTokenizer.from_pretrained(n,revision=r,trust_remote_code=False) for n,r in f]
+              strings=["Task: "+p+"\nAnswer:" for _,p in KEYS]
+              ids=[[tk.encode(p,add_special_tokens=False) for p in strings] for tk in toks]
+              assert ids[0]==ids[1] and len({tuple(x) for x in ids[0]})==16
+              arms=[]
+              for cls,((n,r),tk) in enumerate(zip(f,toks)):
+                  mdl=AutoModelForCausalLM.from_pretrained(n,revision=r,use_safetensors=True,trust_remote_code=False).eval()
+                  out=[]
+                  for v in ids[cls]:
+                      x=torch.tensor([v])
+                      y=mdl.generate(input_ids=x,attention_mask=torch.ones_like(x),do_sample=False,max_new_tokens=28,min_new_tokens=6,pad_token_id=tk.eos_token_id)
+                      out.append(tk.decode(y[0,len(v):],skip_special_tokens=True).strip())
+                  arms.append(out)
+                  del mdl
+              assert all(all(s for s in arm) for arm in arms)
+              assert all(a!=b for a,b in zip(*arms)), "identical paired continuation"
+              return torch.tensor([style(s) for p in zip(*arms) for s in p])
+          def pred(xtrain,ytrain,x):
+              mu=xtrain.mean(dim=0)
+              sd=xtrain.std(dim=0,unbiased=False).clamp_min(1e-4)
+              tr=(xtrain-mu)/sd
+              te=(x-mu)/sd
+              centres=torch.stack([tr[ytrain==i].mean(dim=0) for i in range(2)])
+              return torch.cdist(te,centres).argmin(dim=1)
+          def main():
+              t=time.monotonic()
+              torch.set_num_threads(4)
+              torch.set_num_interop_threads(1)
+              f=[gen(fam) for fam in FAMILIES]
+              labs=torch.tensor([0,1]*16)
+              assert all(x.shape==(32,5) and torch.isfinite(x).all() for x in f)
+              metric={}
+              for target in (0,1):
+                  results={}
+                  for g in GROUPS:
+                      keep=torch.tensor([key[0]==g for key in KEYS for _ in (0,1)])
+                      assert int(keep.sum())==8 and int((~keep).sum())==24
+                      a=pred(f[target][~keep],labs[~keep],f[target][keep])==labs[keep]
+                      b=pred(f[1-target][~keep],labs[~keep],f[target][keep])==labs[keep]
+                      results[g]=dict(n=8, within=int(a.sum()), cross=int(b.sum()), rescues=int((~a&b).sum()), regressions=int((a&~b).sum()))
+                  w=sum(s["within"] for s in results.values())
+                  c=sum(s["cross"] for s in results.values())
+                  metric[str(target)]=dict(within=w,cross=c,groups=results,keep=(c>=20 and c>=w-2 and sum(s["cross"]>=4 for s in results.values())>=3))
+              print("NTL28_RESULT "+json.dumps(dict(pairs_per_family=16, prompt_sha=hashlib.sha256(json.dumps(KEYS).encode()).hexdigest(),metric=metric,decision="REPLICATE" if all(m["keep"] for m in metric.values()) else "NO_TRANSFER_CLAIM",seconds=round(time.monotonic()-t,3)),sort_keys=True))
+          if __name__=="__main__": main()
+          PY
+          python -m py_compile "$RUNNER_TEMP/ntl28.py"
+          timeout 600s python -u "$RUNNER_TEMP/ntl28.py"
+      - name: Remove temporary cache
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ntl28.py" "$RUNNER_TEMP/ntl28-hf"
