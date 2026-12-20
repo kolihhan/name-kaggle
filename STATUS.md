@@ -1,5 +1,14 @@
 # NTL current status
-> **Dot V2 · 2026-12-18 MYT** 执行前先读 [CONTEXT.md](CONTEXT.md) 的 Dot V2 执行顺序和 CPU 队列。NTL-17/18/20 缺输入时列 BLOCKED，依次预检 22A/B/C，未验证不计 READY。 保留原排程与授权。
+> Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
+
+## Current · NTL-23 · 2026-12-20 MYT
+
+One-shot [launch + same-job readback](.github/workflows/exp-ntl23-prompt-residual.yml). Verify the distinct owned title of 22C V1 and its original signature, never resave. 22A/B closed, 17/18/20 still lack admissible inputs. Check this job before doing anything else.
+
+Hypothesis: shared prompt content hides writer style vs the alternative that removing it also removes identity signal. Compare frozen 22B control with [fit-only prompt centering](scripts/dot23.py), unchanged random seed, text-only inference, train-global translation at prediction. TRAIN 2699/150/18, same five GroupKFold splits, fold-local TF-IDF, no validation peers. Pending private offline CPU only, expected 3–12 min, cap 900 s, no GPU. Reject nonpositive BA delta. If positive but paired 2000 prompt bootstrap lower bound ≤0, inconclusive. Otherwise seek independent replication only. Report rescues/regressions, costs, CI. Stop on drift, missing receipt or schema, timeout or nonconvergence. No submission.
+
+---
+
 
 
 
