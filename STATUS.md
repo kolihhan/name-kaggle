@@ -1,7 +1,16 @@
 # NTL current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · NTL-23 · 2026-12-20 MYT
+## Current · NTL-24 · 2026-12-20 MYT
+
+- [NTL-23 primary log, 11:18 MYT](https://github.com/kolihhan/name-kaggle/actions/runs/50574577247/job/156053962683) resolved both V1s. The old charwb address was absent. The unique owned title mapped to [22C word-boundary V1](https://www.kaggle.com/code/kolihhan/ntl-exp22c-grouped-train-word-boundary-20261218). COMPLETE with matching stage, rule SHA, script and group counts. 31.3739% → 29.6336% (−1.7402 pp). **STOP**, no repeat. The earlier 403 did not establish a failed experiment. Save and use the returned ref, or resolve the exact owned title plus version and output signature when the API omits it. Never derive the sole lookup key from a proposed slug.
+- [NTL-23 V1 #153472542](https://www.kaggle.com/code/kolihhan/ntl-exp23-prompt-residual-20261220) COMPLETE, CPU 102.95 s in paired code. BA 31.3739% → 29.3726% (−2.0012 pp, paired prompt bootstrap 95% interval −3.004 to −1.001 pp). All 5 folds down, 87 rescued / 141 regressed. **STOP** this centering recipe. This does not isolate whether useful identity signal was removed or the fit/inference translation differed. .752 Public confirmed #60037620, zero submissions today at 11:15. 17/18/20 still need independent inputs.
+- Next one-shot [NTL-24](.github/workflows/exp-ntl24-logratio.yml) tests a different explanation. A few phrases may have high class specificity despite low global weight, or the counts may be too noisy for 150 prompts. [NB-SVM](scripts/dot24.py) uses one-vs-rest, add-one smoothed class document log ratios inside each fit fold. Same TF-IDF, C, seed, all 2,699 rows, 18 classes, five prompt-disjoint folds, identical .3137385036 control. No inference peers. [Regression tests](scripts/test_dot24.py) passed locally. No outside predictions, hidden inputs or submission.
+- Private offline CPU, expected 2–10 min, hard cap 900 s. Require ≥2 pp gain, paired prompt bootstrap lower 95% bound >0 and improvement on ≥10 classes to justify an independent test. Otherwise stop the standalone sparse classifier series. Report paired flips, fold deltas and cost. No promotion on reused TRAIN. Stop on schema drift, failed convergence or missing receipt. Check this job before any new action.
+
+---
+
+## Historical · NTL-23 · 2026-12-20 MYT
 
 One-shot [launch + same-job readback](.github/workflows/exp-ntl23-prompt-residual.yml). Verify the distinct owned title of 22C V1 and its original signature, never resave. 22A/B closed, 17/18/20 still lack admissible inputs. Check this job before doing anything else.
 

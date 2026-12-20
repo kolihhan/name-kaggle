@@ -1,0 +1,202 @@
+name: NTL-24 fold-local class log ratios
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl24-logratio.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 23
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify private free CPU and run Dot V2 single variable once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv, hashlib, io, json, math, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiSaveKernelRequest, ApiGetKernelRequest, ApiListKernelSessionOutputRequest, ApiGetKernelSessionStatusRequest, KernelExecutionType
+          )
+          slug='ntl-exp24-logratio-20261220'
+          target='kolihhan/'+slug
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          catalog={}
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              for entry in response.kernels or []:
+                  catalog[normalize(entry)]=str(entry.title)
+              refs.update(catalog)
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          assert target not in refs and not api.kernels_list(mine=True,search=slug,page_size=30), 'prior_kernel_no_restart'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          # Follow this accepted V1 only. Never issue another write.
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          def read_exact(ref, output=False):
+              req = ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              req.user_name, req.kernel_slug, req.version_label = *ref.split('/'), 'v1'
+              with api.build_kaggle_client() as client:
+                  svc = client.kernels.kernels_api_client
+                  if not output:
+                      return svc.get_kernel_session_status(req).status.name
+                  raw = svc.list_kernel_session_output(req).log or ''
+              try:
+                  events = json.loads(raw)
+              except ValueError:
+                  events = None
+              if isinstance(events, list):
+                  raw = ''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+
+          def follow(ref, cap):
+              until = time.monotonic()+cap
+              previous = None
+              while time.monotonic() < until:
+                  try:
+                      native = read_exact(ref)
+                  except Exception as exc:
+                      print('read_uncertain_no_resave',type(exc).__name__)
+                      raise SystemExit(2)
+                  if native != previous:
+                      print("native_v1="+native, flush=True)
+                      previous = native
+                  if native in {"COMPLETE","ERROR","CANCEL_ACKNOWLEDGED","CANCELLED","CANCELED"}:
+                      return native, read_exact(ref, True)
+                  if native not in {"QUEUED","RUNNING","PENDING","INITIALIZING"}:
+                      raise SystemExit("unknown_native_no_resave")
+                  time.sleep(45)
+              raise SystemExit("read_deadline_no_resave")
+          previous = 'kolihhan/ntl-exp23-prompt-residual-20261220'
+          assert read_exact(previous)=='COMPLETE', 'prior_exact_v1_no_longer_confirmed'
+          assert set(refs) and all(v.startswith('kolihhan/') for v in refs)
+          assert all(t!='NTL Exp24 Logratio 20261220' for t in catalog.values())
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              pending=[(ref,s) for ref,s in pool.map(state,sorted(refs-{previous})) if s not in terminal]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+str(len(pending)),flush=True)
+          assert not pending,'same_competition_kernel_inflight_or_unknown'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          quota=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(quota)==1 and quota[0].get('refreshAt'), 'quota_reset_unknown'
+          f=quota[0]
+          now=datetime.now(timezone.utc)
+          reset=datetime.fromisoformat(f['refreshAt'])
+          assert now < reset and isinstance(f.get('remaining'),str), 'quota_window_unknown'
+          remaining=float(f['remaining'].removesuffix('h'))
+          assert math.isfinite(remaining) and remaining>=0 and f['remaining'].endswith('h')
+          print('prelaunch_budget='+json.dumps(dict(time=now.isoformat(),remaining=f['remaining'],total=f['total'],reset=reset.isoformat(),daily_gpu_h=round(remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),2),allocated_gpu_h=0,paid_scaling=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          for receipt in ('60037620','59899802'):
+              rows=[r for r in ledger if r.get('ref')==receipt]
+              assert len(rows)==1,'known_official_receipt_unavailable'
+              receipt_state=str(rows[0].get('status','')).rsplit('.',1)[-1].upper()
+              assert receipt_state in {'PENDING','COMPLETE','COMPLETED','ERROR','FAILED','RUNNING','SUBMITTED','CANCELLED'},'unknown_receipt_state'
+              score=str(rows[0].get('publicScore') or '')
+              assert not score or re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',score), 'non_numeric_score'
+              print('official_'+receipt+'='+receipt_state+' public='+score,flush=True)
+          from datetime import timedelta
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          day_receipts=[]
+          for row in ledger:
+              t=datetime.fromisoformat(row['date'].replace('Z','+00:00'))
+              t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(row['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:
+                  day_receipts.append(row['ref'])
+          print('myt_day_receipts='+json.dumps(day_receipts),flush=True)
+          code='"""NTL-24. Response-only inference. Groups are used only during training/splitting."""\nimport json\nimport time\nimport warnings\nfrom pathlib import Path\n\nimport numpy as np\nimport pandas as pd\nfrom sklearn.exceptions import ConvergenceWarning\nfrom sklearn.feature_extraction.text import TfidfVectorizer\nfrom sklearn.metrics import balanced_accuracy_score\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.svm import LinearSVC\nfrom threadpoolctl import threadpool_limits\n\n\ndef log_ratio_scores(x, y, valid, classes):\n    """NB-SVM. Class-conditional document presence, fit partition only."""\n    binary = x.copy()\n    binary.data.fill(1.)\n    total = np.asarray(binary.sum(axis=0)).ravel()\n    scores = []\n    for label in classes:\n        positive = y == label\n        counts = np.asarray(binary[positive].sum(axis=0)).ravel()\n        p, q = counts+1, total-counts+1\n        ratio = np.log(p/p.sum())-np.log(q/q.sum())\n        assert np.isfinite(ratio).all()\n        classifier = LinearSVC(random_state=42, max_iter=5000)\n        classifier.fit(x.multiply(ratio).tocsr(), positive)\n        scores.append(classifier.decision_function(valid.multiply(ratio).tocsr()))\n    return np.column_stack(scores)\n\n\ndef paired(df):\n    t = time.monotonic()\n    groups = df.prompt_id.to_numpy()\n    labels, y = np.unique(df.model, return_inverse=True)\n    predictions = np.full((2, len(y)), -1)\n    deltas = []\n    for tr, va in GroupKFold(5).split(df.text, y, groups):\n        assert not set(groups[tr]) & set(groups[va])\n        assert len(np.unique(y[tr])) == len(np.unique(y[va])) == len(labels)\n        vector = TfidfVectorizer(analyzer="char", ngram_range=(3, 4),\n                                 lowercase=False, min_df=2, max_features=30000)\n        train = vector.fit_transform(df.text.iloc[tr])\n        valid = vector.transform(df.text.iloc[va])\n        model = LinearSVC(random_state=42, max_iter=5000).fit(train, y[tr])\n        predictions[0, va] = model.predict(valid)\n        scores = log_ratio_scores(train, y[tr], valid, model.classes_)\n        predictions[1, va] = model.classes_[scores.argmax(axis=1)]\n        a, b = [balanced_accuracy_score(y[va], p[va]) for p in predictions]\n        deltas.append(float(b-a))\n    assert (predictions >= 0).all()\n    base, candidate = [float(balanced_accuracy_score(y, p)) for p in predictions]\n    control, treatment = predictions == y\n    gains = [float(treatment[y == k].mean()-control[y == k].mean()) for k in np.unique(y)]\n    _, blocks = np.unique(groups, return_inverse=True)\n    counts = np.zeros((blocks.max()+1, len(labels)))\n    gain = np.zeros_like(counts)\n    np.add.at(counts, (blocks, y), 1)\n    np.add.at(gain, (blocks, y), treatment.astype(int)-control.astype(int))\n    n = len(counts)\n    draws = np.random.default_rng(23).multinomial(n, np.full(n, 1/n), size=2000)\n    assert (draws @ counts > 0).all()\n    interval = np.quantile(((draws @ gain)/(draws @ counts)).mean(axis=1), [.025, .975])\n    return dict(class_gain=sorted(gains), base=base, candidate=candidate, delta=candidate-base,\n                rescue=int((treatment & ~control).sum()), regress=int((control & ~treatment).sum()),\n                ci=interval.tolist(), fold_delta=deltas, elapsed_s=round(time.monotonic()-t, 2))\n\n\nif __name__ == "__main__":\n    paths = [p for p in (Path("/kaggle/input/competitions/name-that-llm/train.csv"),\n                         Path("/kaggle/input/name-that-llm/train.csv")) if p.is_file()]\n    assert len(paths) == 1\n    frame = pd.read_csv(paths[0], usecols=["text","prompt_id","model","id"])\n    assert not frame.isna().any().any() and frame.text.str.strip().ne("").all()\n    assert (len(frame), frame.id.nunique(), frame.prompt_id.nunique(), frame.model.nunique()) == (2699,2699,150,18)\n    assert not frame.duplicated(["prompt_id","model"]).any()\n    warnings.filterwarnings("error", category=ConvergenceWarning)\n    with threadpool_limits(limits=2):\n        result = paired(frame)\n    result.update(stage="ntl24", rows=2699, prompts=150, classes=18, folds=5)\n    print("paired_result="+json.dumps(result, allow_nan=False), flush=True)\n'
+          assert hashlib.sha256(code.encode()).hexdigest()=='e1d6c5304929260087591086f6d329f97b05aac55746dae0e1e37441aabcef3c'
+          compile(code,'ntl24','exec')
+          request=ApiSaveKernelRequest()
+          request.slug=target
+          request.new_title='NTL Exp24 Logratio 20261220'
+          request.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],
+              'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          request.language='python'; request.kernel_type='notebook'
+          request.enable_gpu=False; request.enable_tpu=False; request.enable_internet=False; request.is_private=True
+          request.session_timeout_seconds=900
+          request.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          request.competition_data_sources=['name-that-llm']
+          wire=json.loads(request.to_json())
+          assert wire.get('isPrivate') is True and not any(wire.get(k) for k in ('enableGpu','enableTpu','enableInternet','machineShape','datasetDataSources','modelDataSources','kernelDataSources'))
+          print('one_write_begin cpu=true private=true offline=true duration_seconds=900',flush=True)
+          with api.build_kaggle_client() as c:
+              try:
+                  result=c.kernels.kernels_api_client.save_kernel(request)
+              except Exception as e:
+                  print('write_uncertain_no_retry='+type(e).__name__,flush=True)
+                  raise SystemExit(2)
+              assert not result.error and not result.invalid_competition_sources,'save_rejected_no_retry'
+              d=json.loads(result.to_json())
+              print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+              assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int),'save_receipt_incomplete_no_retry'
+          canonical = str(d.get("ref") or "").strip().lower()
+          canonical = re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          if canonical and canonical not in (slug,target):
+              if re.fullmatch('kolihhan/[a-z0-9-]+',canonical):
+                  print('returned_ref='+canonical,flush=True)
+              raise SystemExit('ref_changed_reconcile_by_owned_title_no_resave')
+          print('accepted_target='+target+' version=1',flush=True)
+          native, lines = follow(target,1060)
+          assert native=='COMPLETE','private_24_not_complete'
+          matches=[json.loads(l.strip().split('=',1)[1]) for l in lines if l.strip().startswith('paired_result=')]
+          assert len(matches)==1 and matches[0]['stage']=='ntl24'
+          record=matches[0]
+          assert tuple(record[k] for k in ('rows','classes','prompts','folds'))==(2699,18,150,5)
+          assert abs(record['base']-.3137385036)<1e-8 and 0<=record['candidate']<=1
+          assert abs(record['candidate']-record['base']-record['delta'])<1e-10
+          numbers={k:float(record[k]) for k in ['base','candidate','delta','rescue','regress','elapsed_s']}
+          for k,n in [('ci',2),('fold_delta',5),('class_gain',18)]:
+              assert len(record[k])==n
+              numbers[k]=[float(v) for v in record[k]]
+          print('ntl24_result='+json.dumps(numbers,allow_nan=False))
+          PY
