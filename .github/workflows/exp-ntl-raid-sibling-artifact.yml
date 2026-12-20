@@ -1,0 +1,109 @@
+name: NTL V3 public sibling-source artifact ablation
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl-raid-sibling-artifact.yml]
+permissions: {}
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Compare raw and stripped boundary signatures using author-released public data
+        run: |
+          set -euo pipefail
+          umask 077
+          file="$RUNNER_TEMP/raid-train-none.csv"
+          trap 'rm -f "$file"' EXIT
+          # MIT dataset card: https://huggingface.co/datasets/liamdugan/raid
+          # Public authors' labelled train_none split; never competition or unlabeled test data.
+          curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+            --location --max-time 190 --max-filesize 1150000000 \
+            https://dataset.raid-bench.xyz/train_none.csv -o "$file"
+          python - "$file" <<'PY'
+          import csv, hashlib, json, sys
+          from collections import Counter, defaultdict
+          from pathlib import Path
+
+          # Hypothesis: storage/prompt wrapper markers make the sibling task easier.
+          # On the same exact paired rows compare unmodified vs edge-stripped text,
+          # with identical boundary-only estimator on leave-one-domain-out splits.
+          # Action: quarantine raw boundary signatures if >=5 pp pooled shortcut effect;
+          # even null does not qualify the source without sequencing and leakage checks.
+          pairs = (('cohere', 'cohere-chat'), ('mistral','mistral-chat'), ('mpt','mpt-chat'))
+          models = set(sum(pairs, ()))
+          valid_domains = frozenset(('abstracts','books','news','poetry','recipes','reddit','reviews','wiki'))
+
+          def boundary(text):
+              return (bool(text and text[0].isspace()), text.startswith('\n'),
+                      bool(text and text[-1].isspace()), text.endswith('\n'))
+
+          p=Path(sys.argv[1])
+          with p.open('rb') as rf:
+              digest=hashlib.file_digest(rf, 'sha256').hexdigest()
+          print('raid_file_bytes='+str(p.stat().st_size)+' sha256='+digest, flush=True)
+          csv.field_size_limit(4_000_000)
+          groups = defaultdict(dict)
+          ambiguous = set()
+          counts = Counter()
+          with p.open(encoding='utf-8-sig', newline='') as fh:
+              rd = csv.DictReader(fh)
+              required={'model','domain','decoding','repetition_penalty','attack','source_id','prompt','generation'}
+              if not required <= set(rd.fieldnames or ()):
+                  raise SystemExit('unexpected_schema')
+              for row in rd:
+                  m, domain = row['model'],row['domain']
+                  if m not in models or domain not in valid_domains or row['attack']!='none':
+                      continue
+                  if row['decoding']!='greedy' or row['repetition_penalty']!='no':
+                      continue
+                  src, prompt, text = row['source_id'],row['prompt'],row['generation']
+                  if not src or not prompt or not text.strip():
+                      counts['missing_field']+=1
+                      continue
+                  key=(domain, src)
+                  if m in groups[key]:
+                      ambiguous.add((key,m))
+                      continue
+                  groups[key][m]=(hashlib.sha256(prompt.encode()).digest(), boundary(text), boundary(text.strip()))
+          for key, m in ambiguous:
+              groups[key].pop(m,None)
+          print('qualified_source_groups='+str(len(groups))+' dropped_duplicate_model_group_keys='+str(len(ambiguous))+' bad_fields='+str(counts['missing_field']), flush=True)
+
+          passed=0
+          for a,b in pairs:
+              by=defaultdict(list)
+              for (dom, src), g in groups.items():
+                  if a in g and b in g:
+                      by[dom].append((g[a],g[b]))
+              usable=sorted(d for d in by if len(by[d])>=30)
+              if len(usable)<3:
+                  print('insufficient_pair='+a+'/'+b+' eligible_domains='+str(len(usable)), flush=True)
+                  continue
+              passed+=1
+              same_prompt=0
+              totals=[0.0,0.0]
+              n=0
+              for domain in usable:
+                  fit=[item for d in usable if d!=domain for item in by[d]]
+                  mats=[(Counter(row[0][i] for row in fit),Counter(row[1][i] for row in fit)) for i in (1,2)]
+                  wins=[0.0,0.0]
+                  for row in by[domain]:
+                      n+=2
+                      same_prompt+=int(row[0][0]==row[1][0])
+                      for j,(fa,fb) in enumerate(mats):
+                          for y in (0,1):
+                              feature=row[y][j+1]
+                              votes=(fa[feature]-fb[feature])*(1 if y==0 else -1)
+                              wins[j]+=(1 if votes>0 else 0.5 if votes==0 else 0)
+                  totals=[a0+b0 for a0,b0 in zip(totals,wins)]
+                  print('domain='+json.dumps({'pair':[a,b],'domain':domain,'source_pairs':len(by[domain]),'raw_acc':round(wins[0]/(2*len(by[domain])),6),'stripped_acc':round(wins[1]/(2*len(by[domain])),6)}), flush=True)
+              raw, strip = (v/n for v in totals)
+              print('paired='+json.dumps({'pair':[a,b],'domains':len(usable),'source_pairs':n//2,'byte_equal_prompts':same_prompt,'raw_acc':round(raw,6),'stripped_acc':round(strip,6),'delta_pp':round((raw-strip)*100,4),'quarantine_raw_boundary':raw-strip>=0.05}), flush=True)
+          if passed==0:
+              raise SystemExit('no_qualified_pairs')
+          PY
