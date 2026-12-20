@@ -1,7 +1,16 @@
 # NTL current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · NTL-24 · 2026-12-20 MYT
+## Current · 2026-12-20 11:25 MYT · 22C, 23, 24 closed
+
+- [NTL-24 job](https://github.com/kolihhan/name-kaggle/actions/runs/50575161831/job/156055787574) · [private V1 #153473574](https://www.kaggle.com/code/kolihhan/ntl-exp24-logratio-20261220) **COMPLETE** at 11:24 MYT. Free offline CPU, paired computation 61.21 s, zero GPU. Same 2,699 TRAIN responses, 150 prompts, 18 classes. NB-SVM BA 31.3739% → 27.3378%, −4.0360 pp (paired prompt bootstrap 95% interval −5.704 to −2.296 pp). 243 rescued / 352 regressed. Five folds down, class recall 4 up / 1 tied / 13 down. **STOP standalone sparse classifier series** by preregistration. No new submission. Latest confirmed official .752 (#60037620, 11:21 MYT). No claim of hidden or independent performance.
+- 22C and 23 are terminal, details below. Do not query or rerun them. In future use [receipt resolution](scripts/dot_kernel_identity.py) before an exact native lookup, then validate the output signature. The 22C case and failure cases are covered in [readback tests](scripts/test_dot_kernel_identity.py).
+- Next focus on source coverage rather than retuning TRAIN. [Maniceet](https://www.kaggle.com/maniceet/name-that-llm-openrouter-openai-generations) documents 7,753 passages but only ten labels. [Zayd's collection](https://github.com/zayd8890/Name_That_LLM/blob/Name_That_LLM/README.md) describes 18 models over competition prompts, so cannot establish unseen prompts. [Yauwes](https://huggingface.co/datasets/yauwes/name-that-llm-sota-artifacts) describes fit/evaluation artifacts, no independently matched full-18 population verified here. No data imported. Do not recycle spent sources or promote a subset.
+- 17/18/20 stay blocked on independent aligned inputs. For a new licensed response source, first measure exact request coverage, overlap against official prompts and known training exposure in an approved private environment. Do not treat incomplete coverage as proof against a model. If blocked, implement or validate a new input path without another unchanged monitoring round. No automatic submission.
+
+---
+
+## Preregistration · NTL-24 · 2026-12-20 MYT
 
 - [NTL-23 primary log, 11:18 MYT](https://github.com/kolihhan/name-kaggle/actions/runs/50574577247/job/156053962683) resolved both V1s. The old charwb address was absent. The unique owned title mapped to [22C word-boundary V1](https://www.kaggle.com/code/kolihhan/ntl-exp22c-grouped-train-word-boundary-20261218). COMPLETE with matching stage, rule SHA, script and group counts. 31.3739% → 29.6336% (−1.7402 pp). **STOP**, no repeat. The earlier 403 did not establish a failed experiment. Save and use the returned ref, or resolve the exact owned title plus version and output signature when the API omits it. Never derive the sole lookup key from a proposed slug.
 - [NTL-23 V1 #153472542](https://www.kaggle.com/code/kolihhan/ntl-exp23-prompt-residual-20261220) COMPLETE, CPU 102.95 s in paired code. BA 31.3739% → 29.3726% (−2.0012 pp, paired prompt bootstrap 95% interval −3.004 to −1.001 pp). All 5 folds down, 87 rescued / 141 regressed. **STOP** this centering recipe. This does not isolate whether useful identity signal was removed or the fit/inference translation differed. .752 Public confirmed #60037620, zero submissions today at 11:15. 17/18/20 still need independent inputs.
