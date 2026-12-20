@@ -1,0 +1,60 @@
+# Read only exact previously identified public manifest aggregates; never access data rows or hidden records.
+name: NTL-30E publisher admissibility aggregates
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl30e-admissibility-manifest.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Read publisher aggregate declarations
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import json, hashlib, subprocess, zipfile, io
+          url="https://www.kaggle.com/api/v1/datasets/download/cosmorin/name-that-llm-audited-external-response-sample/manifest.json?datasetVersionNumber=5"
+          raw=subprocess.check_output(["curl","--disable","--proto","=https","--proto-redir","=https","--fail","--silent","--show-error","--location","--max-time","30","--max-filesize","150000",url])
+          assert len(raw)<=150000
+          if raw.startswith(b"PK"):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  info=z.infolist()
+                  assert len(info)==1 and info[0].filename=="manifest.json" and info[0].file_size<=150000
+                  raw=z.read(info[0])
+          assert hashlib.sha256(raw).hexdigest()=="a86b2c8be5372ad0f70f46a147ed19ada16e1f7f052b7a8d14dbc4bc9befd68f"
+          j=json.loads(raw)
+          # Publisher self-reported, strictly aggregate. No labels, predictions, hidden content, values of secrets.
+          keys=("rows","responses_per_model","shared_prompt_groups","full_prompt_sent_variants_per_base_question","identical_full_requests_across_models","independently_authenticated_provider_identities","independently_verified_immutable_snapshots","known_specific_republication_blockers","official_test_hidden_files_packaged","official_train_exact_overlap","official_train_normalized_overlap","official_train_rows_included","oof_or_private_experiment_results_included","own_private_responses_included","provider_identity_uncertainty_is_a_republication_gate","reported_ids_match_published_call_records","selected_exact_duplicates","selected_normalized_duplicates","source_ccby_declaration_live_card_and_archive_agree")
+          def safe(x):
+              if type(x) is bool: return x
+              if type(x) is int and 0<=x<=10000000: return x
+              if isinstance(x,(list,dict)): return {"entry_count":len(x)}
+              if isinstance(x,str) and x.strip().lower() in ("yes","no","unknown","true","false","none"): return x.strip().lower()
+              return "UNKNOWN"
+          report={k:safe(j.get(k)) for k in keys}
+          print("publisher_manifest_aggregates="+json.dumps(report,allow_nan=False))
+          counts=j.get("model_counts")
+          if isinstance(counts,dict) and all(type(n) is int and 0<=n<=1000 for n in counts.values()):
+              print("publisher_model_count="+str(len(counts))+" class_counts="+json.dumps(sorted(counts.values())))
+          else: print("publisher_model_count_unknown")
+          # This cannot prove source rights or exact model identity. All gates need independent verification.
+          print("decision=NO_AUTO_ADMISSION_REVIEW_AGGREGATES")
+          PY
