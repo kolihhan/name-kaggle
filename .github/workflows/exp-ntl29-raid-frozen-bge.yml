@@ -1,0 +1,133 @@
+# Independent public RAID source-held-out representation comparison; no competition data, secrets or submission.
+name: NTL-29 RAID blocked-domain frozen BGE comparison (CPU)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl29-raid-frozen-bge.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Install pinned public CPU runtime
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0'
+          python -m pip install --quiet --disable-pip-version-check 'transformers==4.51.3' 'safetensors==0.5.3' 'huggingface-hub==0.30.2'
+      - name: Compare matched source-blocked semantic and style representations
+        run: |
+          set -euo pipefail
+          umask 077
+          export HF_HOME="$RUNNER_TEMP/ntl29-hf"
+          file="$RUNNER_TEMP/ntl29-train-none.csv"
+          trap 'rm -f "$file"' EXIT
+          curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 190 --max-filesize 1150000000 https://dataset.raid-bench.xyz/train_none.csv -o "$file"
+          python - "$file" <<'PY'
+          import csv, hashlib, json, math, re, sys, time
+          from collections import defaultdict
+          from pathlib import Path
+          import torch
+          import torch.nn.functional as F
+          from transformers import AutoModel, AutoTokenizer
+          torch.set_num_threads(4)
+          start=time.monotonic()
+          p=Path(sys.argv[1])
+          with p.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()=='c5467bca6fc7f5c728c676450c7f84ce401df6c6ccc6d82c47e3b5f3c6d6fce4'
+          pairs=(('mistral','mistral-chat'),('mpt','mpt-chat'))
+          models=set(sum(pairs,()))
+          domains=('abstracts','books','news','poetry','recipes','reddit','reviews','wiki')
+          csv.field_size_limit(4000000)
+          groups=defaultdict(dict); ambiguous=set(); source_domains=defaultdict(set)
+          with p.open(encoding='utf-8-sig',newline='') as fh:
+              rd=csv.DictReader(fh)
+              assert {'model','domain','decoding','repetition_penalty','attack','source_id','prompt','generation'} <= set(rd.fieldnames or ())
+              for r in rd:
+                  m,d,s=r['model'],r['domain'],r['source_id']
+                  if m not in models or d not in domains or r['attack']!='none' or r['decoding']!='greedy' or r['repetition_penalty']!='no': continue
+                  text=r['generation'].strip()
+                  if not s or not text or not r['prompt']: continue
+                  k=(d,s)
+                  source_domains[s].add(d)
+                  if m in groups[k]: ambiguous.add((k,m)); continue
+                  groups[k][m]=(hashlib.sha256(r['prompt'].encode()).digest(),text[:512])
+          for k,m in ambiguous: groups[k].pop(m,None)
+          # Freeze deterministic sample by source id before examining outcomes; only share texts between arms, never features from IDs/prompts.
+          panel=[]
+          for pair in pairs:
+              for d in domains:
+                  keys=[k for k,v in groups.items() if k[0]==d and len(source_domains[k[1]])==1 and all(m in v for m in pair)]
+                  keys=sorted(keys,key=lambda k:hashlib.sha256(('ntl29-20261220|'+k[1]).encode()).digest())
+                  assert len(keys)>=48,'insufficient_source_pairs'
+                  for k in keys[:48]:
+                      a,b=(groups[k][m] for m in pair)
+                      panel.append((pair,d,a,b))
+          print('matched_pairs='+str(len(panel)),flush=True)
+          revision='c759970e785a3feb17764cb268cdfb0b435c9254'
+          modelid='BAAI/bge-small-en-v1.5'
+          tok=AutoTokenizer.from_pretrained(modelid,revision=revision,trust_remote_code=False)
+          model=AutoModel.from_pretrained(modelid,revision=revision,use_safetensors=True,trust_remote_code=False).eval()
+          texts=[a[1] for row in panel for a in row[2:]]
+          # Both arms see exactly the same normalized prefix text. No prompt or metadata used.
+          def style(t):
+              n=max(1,len(t)); w=re.findall(r'\w+',t.lower())
+              return [math.log1p(n),sum(ch in '.,:;!?()' for ch in t)/n,sum(ch.isupper() for ch in t)/n,sum(ch.isdigit() for ch in t)/n,len(set(w))/max(1,len(w))]
+          sv=torch.tensor([style(t) for t in texts]); ev=[]
+          with torch.inference_mode():
+              for i in range(0,len(texts),32):
+                  enc=tok(texts[i:i+32],padding=True,truncation=True,max_length=192,return_tensors='pt')
+                  ev.append(F.normalize(model(**enc).last_hidden_state[:,0,:],dim=1))
+          ev=torch.cat(ev)
+          pos=0
+          abstain=0
+          def predictions(x,fit,labels,held,scale):
+              if scale:
+                  mu=x[fit].mean(0); sd=x[fit].std(0).clamp_min(1e-6)
+                  x=(x-mu)/sd
+              cent=torch.stack([x[fit[labels[fit]==k]].mean(0) for k in (0,1)])
+              dist=torch.cdist(x[held],cent)
+              return dist.argmin(1)
+          passed=[]
+          for pair in pairs:
+              pair_idx=torch.tensor([i for i,row in enumerate(panel) if row[0]==pair])
+              row_idx=torch.stack([2*pair_idx,2*pair_idx+1],dim=1).flatten()
+              labels=torch.arange(len(texts))%2
+              outcomes=[]; rescues=regressions=0; correct_a=correct_b=0
+              for d in domains:
+                  h=torch.tensor([i for i in pair_idx.tolist() if panel[i][1]==d])
+                  held=torch.stack([2*h,2*h+1],dim=1).flatten()
+                  fit=row_idx[~torch.isin(row_idx,held)]
+                  assert len(held)==96 and len(fit)==672 and not torch.isin(fit,held).any()
+                  a=predictions(sv,fit,labels,held,True)==labels[held]
+                  b=predictions(ev,fit,labels,held,False)==labels[held]
+                  na,nb=int(a.sum()),int(b.sum())
+                  rescues+=int((~a&b).sum()); regressions+=int((a&~b).sum())
+                  correct_a+=na; correct_b+=nb
+                  outcomes.append([d,na,nb])
+              same_prompt=sum(int(panel[i][2][0]==panel[i][3][0]) for i in pair_idx.tolist())
+              n=len(row_idx); delta=(correct_b-correct_a)/n
+              gate=correct_b/n>=0.65 and delta>=0.05 and sum(b>a for _,a,b in outcomes)>=6
+              passed.append(gate)
+              print(json.dumps(dict(pair=pair,tested=n,byte_equal_served_prompts=same_prompt,style_correct=correct_a,bge_correct=correct_b,delta_pp=round(delta*100,4),rescues=rescues,regressions=regressions,domain_counts=outcomes,gate=gate)),flush=True)
+          print('decision='+('REPLICATE_ON_EXACT_PROMPT_MATCHED_SOURCE' if all(passed) else 'NO_PROMOTION'), 'seconds='+str(round(time.monotonic()-start,3)),flush=True)
+          PY
