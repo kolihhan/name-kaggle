@@ -1,0 +1,66 @@
+name: NTL-37 GlobeBench exact-label panel qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl37-globebench-panel.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify no concurrent repository run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Measure exact aligned panel and complete-case selection effect
+        run: |
+          python - <<'PY'
+          import hashlib,json,collections,urllib.request
+          REV="5f29c086d4604fb63789918175076201b13a083b"
+          FILES=json.loads("{\"fable5\":[\"anthropic/claude-fable-5\",\"runs/hybrid_fable5/hybrid_scores.jsonl\",\"f491980af47f5953fcd1153448c28aaeabdcdd4d3b0bfe5ff9f00492cffcb067\"],\"opus48\":[\"anthropic/claude-opus-4.8\",\"runs/hybrid_opus48/hybrid_scores.jsonl\",\"b2d3bf7bec66a7d9ef77a574e22c260e4f3524418198d494e79514f84b032548\"],\"opus5\":[\"anthropic/claude-opus-5\",\"runs/hybrid_opus5/hybrid_scores.jsonl\",\"c638e1b38bc915b8017c40e1214fa7c9ed541228a1ad6c5fce860996d0d59fc8\"],\"gemini37flash\":[\"google/gemini-3.7-flash\",\"runs/hybrid_gemini37flash/hybrid_scores.jsonl\",\"bdf161346b17935958057d5f2d59e24f178640975ef2fbb7a2b0e83cd39fe9e2\"],\"glm53\":[\"zhipu/glm-5.3\",\"runs/hybrid_glm53/hybrid_scores.jsonl\",\"1e7e775da1472e038673b004cccb156854eee66c52a65960ccd3c6a76f21eeaa\"],\"gpt55\":[\"openai/gpt-5.5\",\"runs/hybrid_gpt55/hybrid_scores.jsonl\",\"42b5fa69939f7ac1d394c9b53579f98a0954af0670418ad2afd34d1f4d00a718\"],\"sol\":[\"openai/gpt-5.6-sol\",\"runs/hybrid_sol/hybrid_scores.jsonl\",\"500039b7df5c7dd874860abc1a8121f7ca6fcb62155b964765b2db6f6a64fd91\"],\"gpt6astra\":[\"openai/gpt-6-astra\",\"runs/hybrid_gpt6astra/hybrid_scores.jsonl\",\"7aa69afc910a1d6c397f0ddb37f26d9a3597a761ed71da752462aa1d289cee08\"],\"kimi_k3\":[\"moonshot/kimi-k3\",\"runs/hybrid_kimi_k3/hybrid_scores.jsonl\",\"262d6980b341833b6fb74b8943783f1ed73638290b2246655ce617e84e3c05cc\"],\"qwen38max\":[\"qwen/qwen3.8-max\",\"runs/hybrid_qwen38max/hybrid_scores.jsonl\",\"4a91e52a8e722a3098a41604cc36aabdb93dd769a1ec181381d533d30fdf89fc\"]}")
+          root="https://raw.githubusercontent.com/patronus-ai/globebench/"+REV+"/"
+          panels={}
+          for name,(key,path,sha) in FILES.items():
+              with urllib.request.urlopen(root+path,timeout=45) as f:
+                  raw=f.read(16*1024*1024+1)
+              assert len(raw)<=16*1024*1024 and hashlib.sha256(raw).hexdigest()==sha, name+" integrity"
+              rows=[json.loads(line) for line in raw.splitlines() if line.strip()]
+              assert len(rows)==1632 and len({r["item_id"] for r in rows})==1632 and all(r["model_key"]==key for r in rows), name+" key or cardinality"
+              panels[name]={r["item_id"]:(r["domain"],r["served_state"],r["semantic_outcome"]) for r in rows}
+              print("NTL37_SOURCE",name,dict(collections.Counter(v[1] for v in panels[name].values())))
+          base=next(iter(panels.values()))
+          ids=set(base)
+          assert all(set(p)==ids and all(p[k][0]==base[k][0] for k in ids) for p in panels.values()), "domain/item alignment"
+          def distribution(ids):
+              return dict(collections.Counter(base[k][0] for k in ids))
+          def complete(names):
+              return {k for k in ids if all(panels[n][k][1]=="served" for n in names)}
+          all10=complete(list(panels))
+          gpts=["gpt55","sol","gpt6astra"]
+          three=complete(gpts)
+          no_refusal=[k for k in panels if k not in ("fable5","opus5")]
+          eight=complete(no_refusal)
+          def report(label,subset):
+              d=distribution(subset); full=distribution(ids)
+              tv=0.5*sum(abs(d.get(k,0)/len(subset)-v/len(ids)) for k,v in full.items()) if subset else None
+              effect={n:round(sum(panels[n][k][2]=="pass" for k in subset)/len(subset)-sum(panels[n][k][2]=="pass" for k in ids)/len(ids),6) for n in panels} if subset else {}
+              print("NTL37_PANEL",json.dumps({"name":label,"items":len(subset),"domains":d,"domain_tv":tv,"task_success_delta_vs_all":effect},sort_keys=True))
+          print("NTL37_BASE",json.dumps(distribution(ids),sort_keys=True))
+          report("ten_exact_candidate_labels",all10)
+          report("eight_no_heavy_refusal",eight)
+          report("three_GPT_exact_not_GPT6_Sol_or_Luna",three)
+          print("NTL37_SCOPE metadata-only: no model predictions, no text data, no training, no native or official score. Complete cases are selection-biased until audited; no source admitted solely on publication license.")
+          PY
