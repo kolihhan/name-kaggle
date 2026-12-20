@@ -1,0 +1,54 @@
+name: NTL-34B pinned publisher training evidence
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl34b-training-declarations.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Verify no concurrent repository run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Read pinned public metadata training declarations
+        run: |
+          python - <<'PY'
+          import json,re,subprocess,hashlib
+          from html import unescape
+          refs={
+            "harshitakumari256/ntl-atlas-bundle":"518d53499065df8f58b7118714153dff0e10167828aa8770a9dd8f6ca1866f98",
+            "sanpier/ntl-classlm-gpt4":"e97b8a96bbef922bd73a3db33dce568c54d5f79217dd83e94bdfb9dd63edf596"
+          }
+          for ref,expected in refs.items():
+              p=subprocess.run(["curl","--disable","--proto","=https","--proto-redir","=https","--fail","--silent","--location","--max-time","25","--max-filesize","1000000","https://www.kaggle.com/api/v1/datasets/view/"+ref],capture_output=True)
+              if p.returncode: raise RuntimeError("public card unavailable")
+              j=json.loads(p.stdout)
+              assert j.get("ref")==ref and j.get("currentVersionNumber",j.get("versionNumber"))==1 and not j.get("isPrivate",False)
+              raw=" ".join(str(j.get(k,"")) for k in ("title","subtitle","description","datasetDescription"))
+              assert hashlib.sha256(raw.encode()).hexdigest()==expected
+              card=unescape(re.sub(r"<[^>]+>"," ",raw))
+              # Bounded metadata declarations only, no file downloads, text rows, code, or predictions.
+              clauses=re.split(r"[\n\r]+|(?<=[.!?])\s+",card)
+              keep=[]
+              for t in clauses:
+                  t=re.sub(r"\s+"," ",t).strip()
+                  if len(t)<15 or len(t)>350 or re.search(r"\b(?:example|sample text|response text|password|secret|token=|api.key)\b",t,re.I): continue
+                  if re.search(r"\b(?:trained|training|train set|holdout|held.out|out.of.fold|folds?|epochs?|license|licence|provenance|official|validation|external data|source data)\b",t,re.I):
+                      keep.append(t)
+              print("NTL34_DECL "+json.dumps(dict(ref=ref,version=1,description_hash=expected,clauses=keep[:24])))
+          PY
