@@ -1,0 +1,102 @@
+# Read-only public-source eligibility audit, never trains or touches competition files.
+name: NTL-30B split-table external panel schema gate
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl30b-split-table-panel-gate.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Read exact public version metadata and bounded archive
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP"
+          trap 'rm -f ntl30-meta.json ntl30-panel.zip' EXIT
+          ref=cosmorin/name-that-llm-audited-external-response-sample
+          # Exact v5 metadata already verified in #50634944517; pin bytes from that receipt.
+          curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 45 --max-filesize 500000 "https://www.kaggle.com/api/v1/datasets/download/$ref?datasetVersionNumber=5" -o ntl30-panel.zip
+          python - <<'PY'
+          import csv,io,hashlib,zipfile,json,re,collections
+          from pathlib import PurePosixPath
+          from urllib.parse import urlsplit
+          p='ntl30-panel.zip'
+          assert hashlib.sha256(open(p,'rb').read()).hexdigest()=='b72d4e4644bcac413bda0c8c06f7b0e65f8677fdcf1ff963de017197e3276a7c'
+          with zipfile.ZipFile(p) as z:
+              files=[f for f in z.infolist() if not f.is_dir()]
+              assert len(files)<=20 and sum(f.file_size for f in files)<=3000000
+              assert all(not f.filename.startswith('/') and '..' not in PurePosixPath(f.filename).parts for f in files)
+              # Refuse ambiguous competition/test/prediction contents before opening any rows.
+              assert not any(re.search(r'(^|[^a-z])(test|hidden|submission|oof|predictions?)([^a-z]|$)',f.filename.lower()) for f in files),'potential_competition_artifact_refused'
+              tables=[f for f in files if f.filename.lower().endswith('.csv')]
+              print('csv_files='+str(len(tables))+' docs='+str(sum(f.filename.lower().endswith(('.md','.txt','.json')) for f in files)))
+              assert 1<=len(tables)<=4
+              csv.field_size_limit(1000000)
+              label_cols={'model','label','model_name','model_id','source_model'}
+              prompt_cols={'prompt','question','input','prompt_id'}
+              answer_cols={'response','text','answer','generation'}
+              selected=[]
+              for ix,table in enumerate(tables):
+                  with z.open(table) as f:
+                      fields=set(csv.DictReader(io.TextIOWrapper(f,encoding='utf-8-sig',newline='')).fieldnames or ())
+                  matches=bool(fields&label_cols and fields&prompt_cols and fields&answer_cols)
+                  print(json.dumps(dict(table_index=ix,columns=len(fields),has_label=bool(fields&label_cols),has_prompt=bool(fields&prompt_cols),has_response=bool(fields&answer_cols),has_source=bool(fields&{'source_url','url','source','provenance','dataset'}))))
+                  if matches: selected.append(table)
+              assert len(selected)==1,'no_unique_response_table'
+              with z.open(selected[0]) as f:
+                  rd=csv.DictReader(io.TextIOWrapper(f,encoding='utf-8-sig',newline=''))
+                  fields=set(rd.fieldnames or ())
+                  known={'model','label','model_name','model_id','source_model','prompt_id','prompt','question','input','response','text','answer','generation','source','source_url','url','source_id','license','licence','provider','model_version','provenance','dataset','source_license','source_model_id','model_identifier'}
+                  print('recognized_schema='+json.dumps(sorted(fields&known)))
+                  assert not fields&{'test_id','hidden_label','submission','prediction','predicted_label'},'possible_hidden_artifact'
+                  select=lambda seq:next((k for k in seq if k in fields),None)
+                  label=select(('model','label','model_name','model_id','source_model'))
+                  prompt=select(('prompt','question','input','prompt_id'))
+                  answer=select(('response','text','answer','generation'))
+                  source=select(('source_url','url','source','provenance','dataset'))
+                  lic=select(('source_license','license','licence'))
+                  version=select(('model_version','source_model_id','model_identifier','model_id'))
+                  if not all((label,prompt,answer,source)):
+                      raise SystemExit('missing_attribution_or_provenance_schema')
+                  count=collections.Counter(); groups=collections.defaultdict(set); text_hashes=set(); provenance_count=0; licenses=0; versions=0; domains=collections.Counter(); duplicates=0; n=0
+                  for row in rd:
+                      n+=1
+                      assert n<=1000
+                      lab=str(row[label] or '').strip().lower()
+                      pr=str(row[prompt] or '').strip()
+                      ans=str(row[answer] or '').strip()
+                      if not lab or not pr or not ans: continue
+                      assert len(lab)<=100
+                      count[lab]+=1
+                      ph=hashlib.sha256(pr.encode()).digest()
+                      ah=hashlib.sha256(ans.encode()).digest()
+                      duplicates+=ah in text_hashes; text_hashes.add(ah)
+                      groups[ph].add(lab)
+                      prov=str(row[source] or '').strip()
+                      provenance_count+=bool(prov)
+                      licenses+=bool(lic and str(row[lic] or '').strip())
+                      versions+=bool(version and str(row[version] or '').strip())
+                      host=urlsplit(prov).hostname if prov.startswith(('https://','http://')) else None
+                      if host: domains[host]+=1
+                  print(json.dumps(dict(total_rows=n,valid_rows=sum(count.values()),label_count=len(count),class_counts_sorted=sorted(count.values()),prompt_groups=len(groups),full18_groups=sum(len(v)==18 for v in groups.values()),max_group_classes=max(map(len,groups.values()),default=0),duplicate_responses=duplicates,provenance_nonempty=provenance_count,source_license_nonempty=licenses,exact_version_field_nonempty=versions,distinct_url_hosts=len(domains),prompt_field_is_text=prompt!='prompt_id'),allow_nan=False))
+                  # Schema evidence is not proof of rights, independence, exact labels or matched predictions.
+                  print('decision=STRUCTURE_ONLY_REVIEW_UPSTREAM_RIGHTS_AND_EXPOSURE')
+          PY
