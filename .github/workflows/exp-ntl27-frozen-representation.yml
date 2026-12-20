@@ -1,0 +1,192 @@
+# Hypothesis: frozen semantic embeddings give more same-family signal than length/style.
+# Keep 16 paired NTL-26 public authored prompts and generator versions; freeze leave-one-genre-out.
+# Only change input representation for a nearest-centroid head. The comparator uses 5 style signals.
+# Need 22/32 dense correct, at least 4 net gains, and gains in 3/4 genres; otherwise stop.
+# Exploratory reuse, not independent transfer or an official result. Public weights; no secrets or raw outputs.
+name: NTL-27 held-out genre frozen representation test (CPU)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl27-frozen-representation.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DISABLE_XET: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - name: Exclude simultaneous repository Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            test -z "$(printf '%s\n' "$ids" | grep -v -x "$GITHUB_RUN_ID" | sed '/^$/d')"
+          done
+      - name: Install pinned public CPU runtime
+        run: |
+          python -m pip install --quiet --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu 'torch==2.6.0'
+          python -m pip install --quiet --disable-pip-version-check 'transformers==4.51.3' 'safetensors==0.5.3' 'huggingface-hub==0.30.2'
+      - name: Run genre-held-out representation comparison
+        run: |
+          set -euo pipefail
+          export HF_HOME="$RUNNER_TEMP/ntl27-hf"
+          cat > "$RUNNER_TEMP/ntl27.py" <<'PY'
+          import hashlib, json, time
+          import torch
+          from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+          
+          REVISIONS = (
+              ("Qwen/Qwen2.5-0.5B", "060db6499f32faf8b98477b0a26969ef7d8b9987"),
+              ("Qwen/Qwen2.5-0.5B-Instruct", "2b01de6d1108f9b2b5e46a726aa678a359b6c03b"),
+          )
+          GROUPS = {
+              "explain": ("Explain why a clear ice cube looks different from crushed ice.",
+                          "Explain why a box kite is easier to see than a thin line.",
+                          "Explain how a kitchen timer helps pace several small chores.",
+                          "Explain why a fresh notebook opens less flat than an old one."),
+              "narrate": ("Write a short scene about a baker waiting out a rainstorm.",
+                          "Write a short scene where two neighbors trade flower pots.",
+                          "Write a short scene about a map discovered inside a library book.",
+                          "Write a short scene about lost gloves at a bus terminal."),
+              "compare": ("Compare a wall calendar with a pocket planner.",
+                          "Compare a wooden spoon with a silicone spatula for stirring batter.",
+                          "Compare buying a houseplant with growing it from a cutting.",
+                          "Compare a paper map with a handheld compass for a short walk."),
+              "plan": ("Suggest a simple indoor plan for an afternoon at a power-free cabin.",
+                       "Plan three useful steps to organize an overcrowded desk.",
+                       "Suggest a route for a museum visitor with only half an hour.",
+                       "Plan three steps to check whether a board game has all its pieces."),
+          }
+          PROMPTS = [(group,p) for group,items in GROUPS.items() for p in items]
+          MAX_NEW = 28
+          CLIP = 2.0
+          
+          def voting(scores):
+              m = scores.mean(-1).item()
+              return 0 if m > 1e-8 else 1 if m < -1e-8 else -1
+          
+          def main():
+              torch.set_num_threads(4)
+              torch.set_num_interop_threads(1)
+              torch.manual_seed(0)
+              t0 = time.monotonic()
+              assert voting(torch.tensor([8.0, -1.0, -1.5])) == 0
+              assert voting(torch.tensor([8.0, -1.0, -1.5]).clamp(-CLIP, CLIP)) == 1
+              tk = [AutoTokenizer.from_pretrained(n, revision=r, trust_remote_code=False) for n,r in REVISIONS]
+              tok = tk[0]
+              assert tok.get_vocab() == tk[1].get_vocab()
+              def ids(text):
+                  a = tok.encode(text, add_special_tokens=False)
+                  assert a == tk[1].encode(text, add_special_tokens=False)
+                  return a
+              # Identical, manually frozen chat serialization for both generation models.
+              prefixes = [ids("<|im_start|>user\n" + p + "<|im_end|>\n<|im_start|>assistant\n")
+                          for _,p in PROMPTS]
+              assert len(set(tuple(x) for x in prefixes)) == len(PROMPTS)
+              prompt_sha = hashlib.sha256(json.dumps(prefixes, separators=(",",":")).encode()).hexdigest()
+              print("ntl27_prompt_sha=" + prompt_sha, flush=True)
+              models = []
+              for tag,(name,rev) in enumerate(REVISIONS):
+                  model = AutoModelForCausalLM.from_pretrained(name, revision=rev, trust_remote_code=False,
+                             use_safetensors=True, torch_dtype=torch.float32).eval()
+                  models.append(model)
+                  print(f"ntl27_model_ready={tag} {rev}", flush=True)
+              stop = [tok.convert_tokens_to_ids(x) for x in ("<|endoftext|>", "<|im_end|>")]
+              assert len(set(stop)) == 2
+              suffixes = []
+              with torch.inference_mode():
+                  for model in models:
+                      output = []
+                      for pos in range(0, len(prefixes), 4):
+                          chunk = prefixes[pos:pos+4]
+                          width = max(map(len,chunk))
+                          padded = torch.full((len(chunk), width), stop[0], dtype=torch.long)
+                          mask = torch.zeros_like(padded)
+                          for i,seq in enumerate(chunk):
+                              padded[i,-len(seq):] = torch.tensor(seq)
+                              mask[i,-len(seq):] = 1
+                          gen = model.generate(input_ids=padded, attention_mask=mask,
+                                 max_new_tokens=MAX_NEW, min_new_tokens=12, do_sample=False,
+                                 temperature=None, top_p=None, top_k=None, repetition_penalty=1.0,
+                                 eos_token_id=stop, pad_token_id=stop[0], use_cache=True)
+                          for out in gen[:,width:].tolist():
+                              tr = next((k for k,x in enumerate(out) if x in stop),len(out))
+                              # Strip outer whitespace and never feed request or metadata into classifier.
+                              response = tok.decode(out[:tr], skip_special_tokens=True,
+                                                      clean_up_tokenization_spaces=False).strip()
+                              output.append(ids(response))
+                      suffixes.append(output)
+                  # Deliberately reuses the exact NTL-26 mechanism cohort, not new validation.
+                  decoder = lambda x: tok.decode(x,skip_special_tokens=True,clean_up_tokenization_spaces=False)
+                  external = ("sentence-transformers/all-MiniLM-L6-v2",
+                              "1110a243fdf4706b3f48f1d95db1a4f5529b4d41")
+                  dense_tok = AutoTokenizer.from_pretrained(external[0],revision=external[1],trust_remote_code=False)
+                  encoder = AutoModel.from_pretrained(external[0],revision=external[1],
+                                trust_remote_code=False,use_safetensors=True).eval()
+                  labels, genres, pair_ids, texts = [], [], [], []
+                  for i,(group,_) in enumerate(PROMPTS):
+                      if min(len(suffixes[0][i]),len(suffixes[1][i])) < 4:
+                          continue
+                      for k in (0,1):
+                          labels.append(k); genres.append(group); pair_ids.append(i)
+                          texts.append(decoder(suffixes[k][i]).strip())
+                  assert len(texts)==32 and len(set(texts))==32
+                  y = torch.tensor(labels)
+                  def features(t):
+                      n=max(len(t),1)
+                      w=t.split()
+                      return [len(t),len(w),sum(x in ".,:;!?-" for x in t)/n,
+                              sum(x.isupper() for x in t)/n,
+                              len(set(w))/max(len(w),1)]
+                  style = torch.tensor([features(t) for t in texts],dtype=torch.float32)
+                  tok_dense = dense_tok(texts,return_tensors="pt",padding=True,truncation=True,max_length=256)
+                  mask = tok_dense["attention_mask"].unsqueeze(-1)
+                  enc = encoder(**tok_dense).last_hidden_state
+                  dense = torch.nn.functional.normalize((enc*mask).sum(1)/mask.sum(1).clamp(min=1),dim=1)
+                  assert torch.isfinite(dense).all()
+                  def classify(x,train,test,standardize):
+                      if standardize:
+                          m=x[train].mean(0)
+                          sd=x[train].std(0,unbiased=False).clamp(min=1e-6)
+                          x=(x-m)/sd
+                      cent=torch.stack([x[train & (y==k)].mean(0) for k in (0,1)])
+                      dist=torch.cdist(x[test],cent)
+                      pred=dist.argmin(1)
+                      return torch.where((dist[:,0]-dist[:,1]).abs()<1e-7,-1,pred)
+                  out = {}
+                  for g in GROUPS:
+                      test=torch.tensor([z==g for z in genres])
+                      train=~test
+                      assert not set(i for i,b in zip(pair_ids,train) if b) & set(i for i,b in zip(pair_ids,test) if b)
+                      assert (y[test].bincount()==4).all()
+                      style_ok=classify(style,train,test,True)==y[test]
+                      dense_ok=classify(dense,train,test,False)==y[test]
+                      out[g]=dict(n=int(test.sum()),style=int(style_ok.sum()),dense=int(dense_ok.sum()),
+                                  rescues=int((dense_ok & ~style_ok).sum()),regressions=int((style_ok & ~dense_ok).sum()))
+                  st=sum(x["style"] for x in out.values())
+                  de=sum(x["dense"] for x in out.values())
+                  decision = "REPLICATE_NEW_FAMILY" if de >= 22 and de-st >= 4 and sum(
+                              x["dense"]>x["style"] for x in out.values())>=3 else "DO_NOT_PROMOTE"
+                  print("NTL27_RESULT "+json.dumps(dict(pairs=16,style_BA=st/32,dense_BA=de/32,
+                        groups=out,decision=decision,seconds=round(time.monotonic()-t0,3)),sort_keys=True),flush=True)
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python -m py_compile "$RUNNER_TEMP/ntl27.py"
+          timeout 540s python -u "$RUNNER_TEMP/ntl27.py"
+      - name: Remove temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ntl27.py" "$RUNNER_TEMP/ntl27-hf"
