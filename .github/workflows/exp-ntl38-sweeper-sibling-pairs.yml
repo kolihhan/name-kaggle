@@ -1,0 +1,62 @@
+name: NTL-38 same-harness GLM sibling cohort
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl38-sweeper-sibling-pairs.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Verify no concurrent repository run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Pair GLM siblings on identical prompt and harness settings
+        run: |
+          python - <<'PY'
+          import csv, io, hashlib, urllib.request, collections, json, re
+          rev = "7d103ed06e6c4a61ed8d84607816ded1257f5ae6"
+          url = "https://huggingface.co/datasets/zlab-princeton/SWEeper-Bench-traces/resolve/" + rev + "/runs.csv"
+          with urllib.request.urlopen(url, timeout=60) as f:
+              raw=f.read(16*1024*1024+1)
+          assert len(raw)<16*1024*1024
+          rows=list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+          assert len(rows)==5200 and len({r["run_id"] for r in rows})==5200
+          print("NTL38_SOURCE",rev,hashlib.sha256(raw).hexdigest(),len(rows))
+          labels=("glm-5.3","glm-5.3-flash")
+          panels={}
+          for model in labels:
+              group=[r for r in rows if r["model"]==model and r["type"]=="main"]
+              print("NTL38_SETTINGS",model,dict(collections.Counter((r["harness"]+"|"+r["effort"]+"|"+r["prompt"]+"|"+r["template"]+"|"+r["time_budget"]) for r in group)))
+              assert len(group)==200 and len({r["task_id"] for r in group})==200
+              panels[model]={r["task_id"]:r for r in group}
+          a,b=(panels[m] for m in labels)
+          identical=("repo","base_commit","harness","effort","prompt","template","set","time_budget","dataset_revision","prompt_sha256")
+          shared=set(a)&set(b)
+          paired=[k for k in sorted(shared) if all(a[k][f]==b[k][f] and a[k][f] for f in identical) and re.fullmatch("[0-9a-f]{64}",a[k]["prompt_sha256"])]
+          counts=collections.Counter(f for k in shared for f in identical if a[k][f]!=b[k][f])
+          complete=[k for k in paired if all(p[k]["prediction_status"]=="completed" for p in (a,b))]
+          unique_prompts=len({a[k]["prompt_sha256"] for k in complete})
+          summary={"shared_task_ids":len(shared),"exact_prompt_and_settings":len(paired),"mismatched_fields":dict(counts),"completed_both":len(complete),"unique_matched_prompt_hashes":unique_prompts,"model_prediction_status":{m:dict(collections.Counter(r["prediction_status"] for r in p.values())) for m,p in panels.items()}}
+          print("NTL38_RESULT",json.dumps(summary,sort_keys=True))
+          for name,p in panels.items():
+              all_pass=sum(r["overall"]=="pass" for r in p.values())/len(p)
+              matched_pass=sum(p[k]["overall"]=="pass" for k in complete)/len(complete) if complete else None
+              print("NTL38_SELECTION",name,all_pass,matched_pass,None if matched_pass is None else matched_pass-all_pass)
+          print("NTL38_DECISION","MATCHED_METADATA_CANDIDATE" if unique_prompts>=100 else "REJECT_INSUFFICIENT_PAIRING")
+          print("Scope: metadata only; no executable traces, text extraction, model training, GPU, native kernel, or submission. Output service rights and route still required; coding-agent task outcomes are not NTL attribution results.")
+          PY
