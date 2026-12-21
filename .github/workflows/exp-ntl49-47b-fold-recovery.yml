@@ -1,0 +1,79 @@
+name: NTL49 recover completed grouped fold metrics from original V1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl49-47b-fold-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Whole repository guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Trusted Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Diagnose exact acknowledged V1 only, emit safe classifications
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug='ntl-exp47-frozen-pool-paired-20261221'
+          def request(typ):
+              r=typ();r.user_name='kolihhan';r.kernel_slug=slug;r.version_label='v1';return r
+          try:
+              with api.build_kaggle_client() as c:
+                  s=c.kernels.kernels_api_client
+                  state=s.get_kernel_session_status(request(ApiGetKernelSessionStatusRequest)).status.name
+                  print('NTL49 original=153849313 V1 state='+state,flush=True)
+                  assert state=='ERROR'
+                  raw=s.list_kernel_session_output(request(ApiListKernelSessionOutputRequest)).log or ''
+          except Exception as e:
+              print('NTL49 read_error_class='+type(e).__name__,flush=True);raise SystemExit(2)
+          try: events=json.loads(raw)
+          except (TypeError,ValueError): events=None
+          if isinstance(events,list):
+              raw=''.join(str(x.get('data',''))+'\n' for x in events if isinstance(x,dict) and x.get('stream_name') in ('stdout','stderr'))
+          import math,statistics
+          folds={};feature=None
+          for line in raw.splitlines():
+              if not line.startswith('NTL47_AGG '): continue
+              try:o=json.loads(line[len('NTL47_AGG '):])
+              except (TypeError,ValueError):continue
+              if not isinstance(o,dict):continue
+              if o.get('stage')=='feature_done':
+                  feature={k:o[k] for k in ('rows','inference_s','peak_allocated_bytes') if type(o.get(k)) in (int,float) and math.isfinite(o[k])}
+              if o.get('stage')=='fold':
+                  keys=('fold','rows','groups','last_ba','mean_ba','last_macro_f1','mean_macro_f1')
+                  assert set(keys)<=set(o)
+                  row={k:o[k] for k in keys}
+                  assert type(row['fold']) is int and row['fold'] in range(5) and row['fold'] not in folds
+                  assert all(type(row[k]) in (int,float) and math.isfinite(row[k]) and 0<=row[k]<=1 for k in keys[3:])
+                  assert row['rows'] in (539,540) and row['groups']==30
+                  folds[row['fold']]=row
+          assert set(folds)==set(range(5)) and sum(r['rows'] for r in folds.values())==2699
+          a=statistics.mean(r['last_ba'] for r in folds.values());b=statistics.mean(r['mean_ba'] for r in folds.values())
+          better=sum(1 for r in folds.values() if r['mean_ba']>r['last_ba'])
+          error_signature=bool(re.search(r'TypeError:\s*Object of type (?:int64|bool_|int32|float32) is not JSON serializable',raw))
+          print('NTL49 recovered='+json.dumps(dict(folds=[folds[k] for k in range(5)],feature=feature,unweighted_mean_fold_last_ba=a,unweighted_mean_fold_mean_ba=b,delta=b-a,folds_improved=better,numpy_json_serialization_error=error_signature),allow_nan=False),flush=True)
+          # Official pooled BA, rescues/regressions and bootstrap were not emitted and cannot be reconstructed from fold averages.
+          PY
