@@ -1,0 +1,410 @@
+name: NTL-P1 text-only prompt-partner diagnostic on frozen TRAIN panel
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl-p1-prompt-partner.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile private diagnostic and launcher before credentials
+        run: |
+          set -eu
+          cat > pair_probe.py <<'PY'
+          """NTL-P1. Private TRAIN-only diagnostic, no model or example export."""
+          import csv
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+
+          PAIRS = (("gemini-3.7-flash", "gemini-3.8-flash"), ("glm-5.3", "glm-5.3-flash"))
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+
+          def shape(text):
+              """Fixed dense features. No ID, prompt, model name or lexical classifier."""
+              n = max(1, len(text))
+              patterns = [r"\n", r"\n\s*\n", r"[A-Z]", r"\d", r"\*\*", r"(?m)^\s*[-*+] ",
+                          r"(?m)^\s*\d+[.)] ", r"(?m)^#+ ", r"[“”‘’]", r"[—–]", r"[,;:]",
+                          r"[.!?]", r"[(\[]", r"`", r"\b\w{8,}\b"]
+              return np.array([np.log1p(n)] + [len(re.findall(p, text)) / n for p in patterns])
+
+
+          def fit_direction(train_pairs):
+              """Fit a regularized linear ranker to paired differences on other prompts."""
+              assert len(train_pairs) >= 100
+              d = np.stack([shape(a) - shape(b) for a, b in train_pairs])
+              scale = np.maximum(np.sqrt(np.mean(d*d, axis=0)), 1e-8)
+              z = d / scale
+              # Mirroring each pair with the opposite sign gives the same normal equations.
+              return np.linalg.solve(z.T @ z / len(z) + np.eye(z.shape[1]), z.mean(0)) / scale
+
+
+          def mutual(sim, pred, label, keep):
+              """Match without prompts or truths, abstaining on ties and weak overlap."""
+              idx = np.flatnonzero((pred == label) & keep)
+              if len(idx) < 2:
+                  return []
+              view = sim[np.ix_(idx, idx)].copy()
+              np.fill_diagonal(view, -1)
+              best = view.argmax(axis=1)
+              peak = view.max(axis=1)
+              unique = (view == peak[:, None]).sum(axis=1) == 1
+              return [(int(idx[i]), int(idx[j])) for i, j in enumerate(best)
+                      if i < j and best[j] == i and unique[i] and unique[j] and peak[i] >= .10]
+
+
+          def change(edges, score, pred, other):
+              new = pred.copy()
+              for i, j in edges:
+                  if score[i] != score[j]:
+                      loser = i if score[i] < score[j] else j
+                      new[loser] = other[pred[loser]]
+              return new
+
+
+          def probe(panel, fit, key, mask, sim, vectors):
+              a, b = PAIRS[key]
+              weight = fit_direction([(row[a], row[b]) for row in fit if a in row and b in row])
+              pred, truth, groups = panel
+              sign = np.where(pred == a, 1., -1.)
+              score = (vectors @ weight) * sign
+              other = {a: b, b: a}
+              out = pred.copy()
+              upper = real = n = hit = available = 0
+              shuffled = np.zeros(500, dtype=int)
+              rng = np.random.default_rng(20261222 + key)
+              for label in (a, b):
+                  eligible = (pred == label) & (truth == other[label]) & mask
+                  available += int(eligible.sum())
+                  edges = mutual(sim, pred, label, mask)
+                  n += len(edges)
+                  for i, j in edges:
+                      # At most one reassignment allowed per edge. Oracle may abstain.
+                      upper += int(eligible[i] or eligible[j])
+                      real += int(groups[i] == groups[j])
+                      hit += int(groups[i] == groups[j] and (eligible[i] or eligible[j]))
+                  out = change(edges, score, out, other)
+                  # Random perfect matching of the same endpoints in each prediction bucket.
+                  # Original edges may recur. With two endpoints there is no partner contrast.
+                  ids = np.array(edges, dtype=int).ravel()
+                  if ids.size:
+                      for k in range(len(shuffled)):
+                          pairs = rng.permutation(ids).reshape(-1, 2)
+                          alt = change(pairs, score, pred, other)
+                          shuffled[k] += int((alt == truth).sum() - (pred == truth).sum())
+              gain = (out == truth).astype(int) - (pred == truth).astype(int)
+              assert gain.sum() <= upper <= available
+              result = dict(
+                  eligible=available, edges=n, same_prompt=real, oracle=upper,
+                  same_prompt_oracle=hit, flips=int((out != pred).sum()),
+                  rescues=int((gain > 0).sum()), regressions=int((gain < 0).sum()),
+                  net=int(gain.sum()), shuffled_mean=float(shuffled.mean()))
+              return result, gain, shuffled
+
+
+          def evaluate(data, released):
+              assert len(data) == 2699 and len(released) == 540
+              assert all(i in data and data[i]["model"] == y for i, (y, _) in released.items())
+              labels = {r["model"] for r in data.values()}
+              assert len(labels) == 18 and all(x in labels for pair in PAIRS for x in pair)
+              assert all(y in labels for _, y in released.values())
+              assert all(r["prompt_id"] and r["text"].strip() for r in data.values())
+              # Sort once for deterministic random controls. IDs are never model features.
+              ids = sorted(released)
+              truth = np.array([released[i][0] for i in ids])
+              pred = np.array([released[i][1] for i in ids], dtype=object)
+              groups = np.array([data[i]["prompt_id"] for i in ids])
+              dev = set(groups)
+              assert len(dev) == 30 and all(set(truth[groups == g]) == labels for g in dev)
+              assert int((truth != pred).sum()) == 210
+              fit = {}
+              for row in data.values():
+                  g = row["prompt_id"]
+                  if g not in dev:
+                      by_label = fit.setdefault(g, {})
+                      assert row["model"] not in by_label
+                      by_label[row["model"]] = row["text"]
+              assert len(fit) == 120 and dev.isdisjoint(fit)
+              texts = [data[i]["text"] for i in ids]
+              vectors = np.stack([shape(x) for x in texts])
+              # Transductive word overlap for candidate retrieval only, no classifier fit.
+              x = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True).fit_transform(texts)
+              sim = (x @ x.T).toarray()
+              result = {"n": len(ids), "groups": len(dev), "baseline": float((truth == pred).mean())}
+              for prefix in ("full", "thin"):
+                  mask = np.ones(len(ids), dtype=bool)
+                  if prefix == "thin":
+                      mask[np.random.default_rng(51).choice(len(ids), 180, replace=False)] = False
+                  gain = np.zeros(len(ids), dtype=int)
+                  null = np.zeros(500, dtype=int)
+                  for k, pair in enumerate(("flash", "glm")):
+                      stats, delta, shuffled = probe((pred, truth, groups), list(fit.values()),
+                                                    k, mask, sim, vectors)
+                      result.update({prefix + "_" + pair + "_" + s: v for s, v in stats.items()})
+                      gain += delta
+                      null += shuffled
+                  assert not gain[~mask].any()
+                  # Masked rows retain control predictions. Report BA on the same balanced 540.
+                  result[prefix + "_delta_ba"] = float(gain.mean())
+                  result[prefix + "_shuffle95_net"] = float(np.quantile(null, .95))
+                  blocks = np.array([gain[groups == g].sum() for g in sorted(dev)])
+                  ci = np.random.default_rng(50).choice(blocks, (4000, 30)).sum(1)/len(ids)
+                  result[prefix + "_ci_lo"], result[prefix + "_ci_hi"] = map(float, np.quantile(ci,[.025,.975]))
+              return result
+
+
+          def main(released):
+              start = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              paths = [p / "name-that-llm/train.csv" for p in roots]
+              path, = [p for p in paths if p.is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == TRAIN_SHA256
+              with path.open(encoding="utf-8-sig", newline="") as f:
+                  rows = list(csv.DictReader(f))
+              assert len(rows) == 2699
+              summary = evaluate({r["id"]: r for r in rows}, released)
+              summary["seconds"] = round(time.monotonic()-start, 3)
+              print("P1_AGG " + json.dumps(summary, allow_nan=False), flush=True)
+          PY
+          cat > test_pair_probe.py <<'PY'
+          """Synthetic invariants for NTL-P1. No competition files or credentials."""
+          import json
+          import unittest
+
+          import numpy as np
+
+          from pair_probe import PAIRS, evaluate, mutual
+
+
+          def dataset(reverse=False):
+              labels = [x for pair in PAIRS for x in pair] + [f"model{i}" for i in range(14)]
+              source, frozen = {}, {}
+              for g in range(150):
+                  for i, label in enumerate(labels):
+                      if (g, i) == (149, 17):
+                          continue
+                      row = f"row-{g:03}-{i:02}"
+                      token = "ABC!!" if ((i % 2 == 0) ^ (reverse and g < 30)) else "abc"
+                      source[row] = dict(text=f"topic{g} task{g} clue{g} {token}", model=label, prompt_id=f"group{g}")
+                      if g < 30:
+                          p = i-1 if i in (1,3) else (17 if 4 <= i < 9 else i)
+                          frozen[row] = [label, labels[p]]
+              return source, frozen
+
+
+          class Check(unittest.TestCase):
+              def test_mutual_only(self):
+                  sim = np.array([[1,.3,.2],[.3,1,.1],[.2,.1,1]])
+                  pred, keep = np.array(["a"]*3), np.ones(3, bool)
+                  self.assertEqual(mutual(sim,pred,"a",keep),[(0,1)])
+                  self.assertEqual(mutual(np.ones((3,3)),pred,"a",keep),[])
+                  self.assertEqual(mutual(np.eye(3),pred,"a",keep),[])
+                  self.assertEqual(mutual(sim,pred,"a",~keep),[])
+
+              def test_aligned_and_reversed(self):
+                  for reverse, sign in [(False,1),(True,-1)]:
+                      out = evaluate(*dataset(reverse))
+                      json.dumps(out, allow_nan=False)
+                      for pair in ("flash","glm"):
+                          self.assertEqual(out["full_"+pair+"_oracle"],30)
+                          self.assertEqual(out["full_"+pair+"_net"],sign*30)
+                          self.assertLess(out["thin_"+pair+"_same_prompt"],30)
+                      self.assertAlmostEqual(out["full_delta_ba"],sign/9)
+                      self.assertFalse(any(isinstance(v,str) for v in out.values()))
+
+              def test_reject_corrupt_join(self):
+                  rows, panel = dataset()
+                  panel["row-000-00"][0] = "unknown"
+                  with self.assertRaises(AssertionError):
+                      evaluate(rows, panel)
+
+              def test_reject_group_mix(self):
+                  rows, panel = dataset()
+                  rows["row-000-00"]["prompt_id"] = "group31"
+                  with self.assertRaises(AssertionError):
+                      evaluate(rows, panel)
+
+              def test_order_invariance(self):
+                  rows,panel = dataset()
+                  out = evaluate(rows,panel)
+                  self.assertEqual(out,evaluate(rows,dict(reversed(list(panel.items())))))
+                  self.assertEqual(sorted(list(out) + ['seconds']), ["baseline", "full_ci_hi", "full_ci_lo", "full_delta_ba", "full_flash_edges", "full_flash_eligible", "full_flash_flips", "full_flash_net", "full_flash_oracle", "full_flash_regressions", "full_flash_rescues", "full_flash_same_prompt", "full_flash_same_prompt_oracle", "full_flash_shuffled_mean", "full_glm_edges", "full_glm_eligible", "full_glm_flips", "full_glm_net", "full_glm_oracle", "full_glm_regressions", "full_glm_rescues", "full_glm_same_prompt", "full_glm_same_prompt_oracle", "full_glm_shuffled_mean", "full_shuffle95_net", "groups", "n", "seconds", "thin_ci_hi", "thin_ci_lo", "thin_delta_ba", "thin_flash_edges", "thin_flash_eligible", "thin_flash_flips", "thin_flash_net", "thin_flash_oracle", "thin_flash_regressions", "thin_flash_rescues", "thin_flash_same_prompt", "thin_flash_same_prompt_oracle", "thin_flash_shuffled_mean", "thin_glm_edges", "thin_glm_eligible", "thin_glm_flips", "thin_glm_net", "thin_glm_oracle", "thin_glm_regressions", "thin_glm_rescues", "thin_glm_same_prompt", "thin_glm_same_prompt_oracle", "thin_glm_shuffled_mean", "thin_shuffle95_net"])
+
+
+          if __name__ == "__main__":
+              unittest.main()
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl-p1-prompt-partner-cpu-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=4,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          assert not api.kernels_list(mine=True,search=target.split('/')[1],page_size=30),'previous target exists'
+          # No GPU. GGA51 uses only public CPU games in Actions, no native sessions.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50869551612,'GGA changed, reconcile first'
+          assert not any(x['id']!=50869551612 and x['status']!='completed' for x in rs)
+          data=(Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').read_text()
+          code=Path('pair_probe.py').read_text()+'\nmain(json.loads('+repr(data)+'))\n'
+          compile(code,'private_pair_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL P1 Prompt Partner CPU 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=240;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('machineShape') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and not wire.get('modelDataSources')
+          print('one_write_begin private=true offline=true CPU=true cap=240 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          fields=set(["baseline", "full_ci_hi", "full_ci_lo", "full_delta_ba", "full_flash_edges", "full_flash_eligible", "full_flash_flips", "full_flash_net", "full_flash_oracle", "full_flash_regressions", "full_flash_rescues", "full_flash_same_prompt", "full_flash_same_prompt_oracle", "full_flash_shuffled_mean", "full_glm_edges", "full_glm_eligible", "full_glm_flips", "full_glm_net", "full_glm_oracle", "full_glm_regressions", "full_glm_rescues", "full_glm_same_prompt", "full_glm_same_prompt_oracle", "full_glm_shuffled_mean", "full_shuffle95_net", "groups", "n", "seconds", "thin_ci_hi", "thin_ci_lo", "thin_delta_ba", "thin_flash_edges", "thin_flash_eligible", "thin_flash_flips", "thin_flash_net", "thin_flash_oracle", "thin_flash_regressions", "thin_flash_rescues", "thin_flash_same_prompt", "thin_flash_same_prompt_oracle", "thin_flash_shuffled_mean", "thin_glm_edges", "thin_glm_eligible", "thin_glm_flips", "thin_glm_net", "thin_glm_oracle", "thin_glm_regressions", "thin_glm_rescues", "thin_glm_same_prompt", "thin_glm_same_prompt_oracle", "thin_glm_shuffled_mean", "thin_shuffle95_net"])
+          deadline=time.monotonic()+660
+          last=None
+          while time.monotonic()<deadline:
+              state=read_exact()
+              if state!=last: print('native_v1='+state,flush=True);last=state
+              if state=='COMPLETE':
+                  for line in read_exact(True):
+                      if not line.startswith('P1_AGG '): continue
+                      a=json.loads(line[7:])
+                      assert set(a)==fields and all(type(v) in (float,int) and math.isfinite(v) for v in a.values())
+                      assert a['n']==540 and a['groups']==30
+                      print('P1_RESULT '+json.dumps(a,allow_nan=False),flush=True)
+                      raise SystemExit(0)
+                  raise SystemExit('no aggregate; no resave')
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'},'stop without resave'
+              time.sleep(30)
+          raise SystemExit('unknown completion; reconcile exact V1 only')
+          PY
+          python -m py_compile pair_probe.py test_pair_probe.py launch.py
+      - name: Unit-test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2
+          python -m unittest -v test_pair_probe
+      - name: Verify pinned public author files without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import os,json,hashlib,urllib.request,re
+          from pathlib import Path
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name,sha):
+              with urllib.request.urlopen(root+name,timeout=25) as r: raw=r.read(524289)
+              assert len(raw)<=524288 and hashlib.sha256(raw).hexdigest()==sha
+              rows=json.loads(raw)['predictions']
+              m={str(x['id']):[str(x['label']),str(x['pred'])] for x in rows}
+              assert len(rows)==len(m)==540 and all(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',z) for k,v in m.items() for z in (k,*v))
+              return m
+          a=get('final_local_seed0.json','05d8a14b86ecc1d7e65b7fcc46d43c25636bbbf9d22ce4ee75c30ce6b7d72470')
+          b=get('final_hub_seed1.json','badd83d53685d1d3b40b76848b9b31e02d61872030ef0e5ff7e1f141e649f984')
+          assert a==b
+          (Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').write_text(json.dumps(a,separators=(',',':'),sort_keys=True))
+          PY
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check own terminal census and budget then one private CPU diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
