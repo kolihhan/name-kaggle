@@ -1,0 +1,77 @@
+name: NTL40 one-shot owned catalog resolution
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl40-owned-catalog.yml']
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Repo-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Own catalog metadata, free quota, original score
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess, math
+          from datetime import datetime, timezone
+          from kaggle import api
+          q=api.quota_view(); gpu=q.gpu_quota
+          assert gpu is not None and gpu.is_pay_to_scale_enabled is False
+          remaining=(gpu.total_time_allowed-gpu.time_used).total_seconds()/60
+          reset=q.quota_refresh_time
+          now=datetime.now(timezone.utc)
+          if reset.tzinfo is None: reset=reset.replace(tzinfo=timezone.utc)
+          assert reset>now and remaining>=0
+          print("NTL40_QUOTA "+json.dumps(dict(remaining_min=remaining,paid=False,reset=reset.isoformat(),daily_min=remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),observed_at=now.isoformat())))
+          p=subprocess.run(["kaggle","competitions","submissions","name-that-llm","-v","-q"],capture_output=True,text=True,timeout=45)
+          assert p.returncode==0,"ledger_read_failed"
+          ledger=list(csv.DictReader(io.StringIO(p.stdout)))
+          for r in ledger:
+              if r.get("ref")=="60037620":
+                  print("NTL40_ORIGINAL "+json.dumps({k:r.get(k) for k in ("ref","status","publicScore","date")}))
+          # Unlike NTL35, use the complete owner catalog without search or
+          # competition filters. Never request rejected session/output route.
+          count=pages=0; seen=set(); token=None; matches=[]; complete=False
+          expected_ref="kolihhan/ntl-exp22c-grouped-train-charwb-20261218"
+          try:
+              for _ in range(12):
+                  response=api.kernels_list_with_response(mine=True,page_token=token,page_size=100)
+                  if response is None: raise ValueError("missing response")
+                  rows=response.kernels or []
+                  pages+=1;count+=len(rows)
+                  for row in rows:
+                      d=json.loads(row.to_json())
+                      ref=str(d.get("ref","")).strip().lower()
+                      ref=re.sub(r"^(?:https://(?:www\.)?kaggle\.com)?/?code/","",ref).strip("/")
+                      kid=str(d.get("kernelId",d.get("id","")))
+                      if ref==expected_ref or kid=="153062468":
+                          matches.append({k:d.get(k) for k in ("ref","id","kernelId","versionNumber","status","runStatus","isPrivate")})
+                  token=response.next_page_token
+                  if not token:
+                      complete=True; break
+                  if token in seen: raise ValueError("repeat page token")
+                  seen.add(token)
+          except Exception as exc:
+              print("NTL40_CATALOG_ERROR "+type(exc).__name__)
+          print("NTL40_OWNER_CATALOG "+json.dumps(dict(pages=pages,returned=count,exhausted=complete,matches=matches,native_occupancy="UNKNOWN; only exact authoritative version/state could establish original state, not general occupancy")))
+          print("NTL40_SCOPE read only; no native write or GPU allocation")
+          PY
