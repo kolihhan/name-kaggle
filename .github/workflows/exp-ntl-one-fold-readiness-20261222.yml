@@ -1,0 +1,90 @@
+name: NTL 06:00 paired training readiness (read-only)
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl-one-fold-readiness-20261222.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare and compile read-only code
+        run: |
+          set -eu
+          umask 077
+          cat > clearance.py <<'PY'
+          import csv,io,json,math,re,subprocess
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          # Report only public-safe counts; absence of a naming match is not proof a reservation is released.
+          broad = [ref for ref in allrefs if re.search(r'(?:one-fold|onefold|paired.*(?:train|objective)|alpha0.*alpha1)',ref)]
+          print('candidate_name_count='+str(len(broad)),flush=True)
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_gpu_device_min=0,paid_scaling=False,reserved_min=q.time_reserved.total_seconds()/60)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          print('READ_ONLY_NO_LAUNCH',flush=True)
+          PY
+          python -m py_compile clearance.py
+      - name: Read same-competition owned runtimes, quota and original ledger
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u clearance.py
