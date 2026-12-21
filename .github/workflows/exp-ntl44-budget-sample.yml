@@ -1,0 +1,64 @@
+name: NTL44 budget sample representation
+# Hypothesis: NTL40 measures preferentially short batches because the first
+# length-sorted window is truncated; quantile-stratified batch selection
+# restores representative padding and arithmetic workload. Authored lengths
+# only; engineering test, not model accuracy or GPU throughput.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl44-budget-sample.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  budget:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Repo-wide no overlap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Test real NTL40 batch selection on authored lengths
+        run: |
+          set -eu
+          curl -fsSL --max-time 15 https://raw.githubusercontent.com/kolihhan/name-kaggle/8708fb15326866afef34fb408f1477973cdae4bb/scripts/dot_ntl40_tag_budget.py -o ntl40.py
+          python - <<'PY'
+          import ntl40, math, statistics
+          # deterministic two distributions, no samples/model weights from any competition.
+          def metrics(batches, lens):
+              rows=sum(map(len,batches))
+              return tuple(sum(len(b)*max(lens[i] for i in b)**p for b in batches)/rows for p in (1,2))
+          def representative(plans,lens):
+              # sample full matched-size batches across all training folds/epochs.
+              # Preserve short trailing batches in the full denominator, not timing.
+              full=[b for plan in plans for b in plan if len(b)==ntl40.BATCH]
+              full.sort(key=lambda b:max(lens[i] for i in b))
+              return [full[min(len(full)-1, int((i+.5)*len(full)/ntl40.MEASURE))] for i in range(ntl40.MEASURE)]
+          for scenario,lens in [
+              ('linear',[16+(i*37)%497 for i in range(2160)]),
+              ('mixed',[64+(i*37)%65 if i%4 else 470+i%43 for i in range(2160)]),
+          ]:
+              inds=list(range(len(lens)))
+              plans=[ntl40.paired_batches(inds,lens,ntl40.SEED+100*j) for j in range(15)]
+              full=[b for plan in plans for b in plan]
+              old=plans[0][ntl40.WARMUP:ntl40.WARMUP+ntl40.MEASURE]
+              new=representative(plans,lens)
+              a,b,c=metrics(full,lens),metrics(old,lens),metrics(new,lens)
+              err=lambda x: tuple(abs(v/t-1) for v,t in zip(x,a))
+              print(scenario,'full',a,'old',b,'new',c,'old_abs_relative_error',err(b),'new_abs_relative_error',err(c))
+              # Exact criteria frozen before execution: old underestimates token volume by >=15%;
+              # new <=5% first moment and <=10% second moment in BOTH authored scenarios.
+              assert b[0] <= .85*a[0] and err(c)[0]<=.05 and err(c)[1]<=.10
+          print('NTL44 engineering evidence PASS; no GPU timing, training, accuracy, data, or score')
+          PY
