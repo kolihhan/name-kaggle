@@ -1,0 +1,71 @@
+name: NTL48 original native 47B terminal failure diagnosis
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl48-47b-original-error-readback.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Whole repository guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Trusted Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Diagnose exact acknowledged V1 only, emit safe classifications
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          import json,re
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          slug='ntl-exp47-frozen-pool-paired-20261221'
+          def request(typ):
+              r=typ();r.user_name='kolihhan';r.kernel_slug=slug;r.version_label='v1';return r
+          try:
+              with api.build_kaggle_client() as c:
+                  s=c.kernels.kernels_api_client
+                  state=s.get_kernel_session_status(request(ApiGetKernelSessionStatusRequest)).status.name
+                  print('NTL48 original=153849313 V1 state='+state,flush=True)
+                  assert state=='ERROR'
+                  raw=s.list_kernel_session_output(request(ApiListKernelSessionOutputRequest)).log or ''
+          except Exception as e:
+              print('NTL48 read_error_class='+type(e).__name__,flush=True);raise SystemExit(2)
+          try: events=json.loads(raw)
+          except (TypeError,ValueError): events=None
+          if isinstance(events,list):
+              raw=''.join(str(x.get('data',''))+'\n' for x in events if isinstance(x,dict) and x.get('stream_name') in ('stdout','stderr'))
+          found=[]
+          patterns={'cuda_oom':r'CUDA out of memory|OutOfMemoryError','cpu_memory':r'MemoryError|oom.kill|Killed by signal','mount_or_file':r'FileNotFoundError|No such file','import_dependency':r'ModuleNotFoundError|ImportError','assertion':r'AssertionError','runtime_cap':r'bounded runtime exhausted|time limit|DeadlineExceeded','readout_convergence':r'readout convergence failed|ConvergenceWarning','nonfinite':r'non.finite|nonfinite|NaN','shape':r'shape mismatch|size mismatch|mat1 and mat2|dimension out of range','cuda_runtime':r'CUDA error|CUDNN_STATUS|device-side assert','value_error':r'ValueError','runtime_error':r'RuntimeError','type_error':r'TypeError','key_error':r'KeyError','index_error':r'IndexError'}
+          for k,pattern in patterns.items():
+              if re.search(pattern,raw,re.I):found.append(k)
+          stages=[]
+          for line in raw.splitlines():
+              if line.startswith('NTL47_AGG '):
+                  try:o=json.loads(line[len('NTL47_AGG '):])
+                  except (TypeError,ValueError):continue
+                  if isinstance(o,dict):
+                      stages.append({k:o[k] for k in ('stage','rows','groups','classes','exposures','fold','elapsed_s','fold_sha_verified','train_sha_verified','weights_verified') if k in o and (type(o[k]) in (int,float,bool) or (k=='stage' and type(o[k]) is str and re.fullmatch(r'[a-zA-Z0-9_-]{1,25}',o[k])))})
+          # Only numeric source line references; no exception text, model inputs or raw output.
+          line_ids=sorted(set(int(n) for n in re.findall(r'File "[^"\n]*?(?:private_model\.py|__notebook__\.ipynb|__notebook_source__\.py)", line (\d+)',raw)))[:25]
+          print('NTL48 diagnostic='+json.dumps(dict(log_present=bool(raw),stages=stages,classes=found,source_lines=line_ids),allow_nan=False),flush=True)
+          if not found and not stages:raise SystemExit('unlocalized; no repeat')
+          PY
