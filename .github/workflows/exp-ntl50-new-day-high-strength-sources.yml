@@ -1,0 +1,87 @@
+name: NTL50 new-day high-strength public source qualification
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl50-new-day-high-strength-sources.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Assert no competing repo workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+          echo "repo_active_other=0"
+      - name: Install pinned Kaggle API
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read recent competitive public notebook metadata and original official ledger only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess, math
+          from datetime import datetime, timezone, timedelta
+          from kaggle import api
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=60)
+              if r.returncode: raise RuntimeError('read_only_cli_failed')
+              return r.stdout
+          def parse(s):
+              return datetime.fromisoformat(str(s).replace('Z','+00:00')).replace(tzinfo=timezone.utc) if '+' not in str(s) and not str(s).endswith('Z') else datetime.fromisoformat(str(s).replace('Z','+00:00'))
+          now=datetime.now(timezone.utc)
+          myt=timezone(timedelta(hours=8))
+          quotas=json.loads(cli('quota','--format','json'))
+          g=[x for x in quotas if x.get("resource")=="GPU"]
+          assert len(g)==1 and g[0].get("refreshAt")
+          reset=parse(g[0]["refreshAt"])
+          assert reset>now
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False
+          assert q.total_time_allowed is not None and q.time_used is not None and q.time_reserved is not None
+          balance=(q.total_time_allowed-q.time_used).total_seconds()/60
+          days=max(1,math.ceil((reset-now).total_seconds()/86400))
+          print("NTL50_QUOTA "+json.dumps(dict(observed=now.isoformat(),remaining_min=balance,reserved_min=q.time_reserved.total_seconds()/60,reset=reset.isoformat(),day_budget_min=balance/days,paid=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          matched=[r for r in ledger if r.get('ref')=='60037620']
+          assert len(matched)==1,"original_receipt_unknown"
+          r=matched[0]
+          print("NTL50_ORIGINAL "+json.dumps({"ref":r.get("ref"),"status":r.get("status"),"publicScore":r.get("publicScore")}),flush=True)
+          print("NTL50_DAY_REFS "+json.dumps([x["ref"] for x in ledger if x.get("date") and parse(x["date"]).astimezone(myt).date()==now.astimezone(myt).date()]),flush=True)
+          response=api.kernels_list_with_response(competition='name-that-llm',sort_by='dateRun',page_size=100)
+          assert response and response.kernels,"empty_public_listing"
+          found=[]
+          cutoff=datetime(2026,12,20,17,58,tzinfo=timezone.utc)
+          new_count=0;score_fields=0
+          for entry in response.kernels:
+              d=json.loads(entry.to_json())
+              ref=str(d.get('ref') or getattr(entry,'ref',''))
+              title=str(d.get('title') or getattr(entry,'title',''))
+              date=d.get('lastRunTime') or ''
+              try:new=parse(date)>cutoff
+              except (ValueError,TypeError):new=None
+              if new is True:new_count+=1
+              val=d.get('publicScore')
+              try:score=float(val);score=score if math.isfinite(score) and 0<=score<=1 else None
+              except (ValueError,TypeError):score=None
+              if score is not None:score_fields+=1
+              hit=re.search(r"(?<![0-9])0[.\-](?:76[0-9]|7[7-9][0-9]|[89][0-9][0-9])(?![0-9])",title)
+              if ref and (hit or (score is not None and score>=.760)):
+                  found.append(dict(ref=ref,title=title,lastRunTime=str(date),new_since_prior=new,publicScore=score,score_field_present=score is not None,version=d.get('currentVersionNumber') or d.get('versionNumber'),title_hint=bool(hit)))
+          print("NTL50_QUERY "+json.dumps(dict(rows=len(response.kernels),new_since_prior_known=new_count,score_fields=score_fields,candidates=len(found))),flush=True)
+          for row in found:print("NTL50_CANDIDATE "+json.dumps(row,ensure_ascii=False),flush=True)
+          print("NTL50_READ_ONLY no data/code download, no save, no submission",flush=True)
+          PY
