@@ -1,0 +1,275 @@
+name: NTL47B official TRAIN frozen pooling pair with own-project census
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl47b-frozen-pool-paired.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 49
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile exact private script and trusted launcher before credentials
+        run: |
+          set -eu
+          cat > private_model.py <<'PY'
+          """NTL47 frozen Qwen3-4B-base paired pooling, official TRAIN only."""
+          import hashlib,json,math,os,time,warnings
+          from pathlib import Path
+          os.environ["CUDA_VISIBLE_DEVICES"]="0"
+          os.environ["OMP_NUM_THREADS"]="2"
+          os.environ["MKL_NUM_THREADS"]="2"
+          START=time.monotonic()
+          CAP=2100
+          def guard():
+              if time.monotonic()-START>=CAP: raise SystemExit("bounded runtime exhausted, no metric")
+          def emit(obj): print("NTL47_AGG "+json.dumps(obj,allow_nan=False),flush=True)
+          def main():
+              if os.environ.get("KAGGLE_IS_COMPETITION_RERUN"): raise SystemExit("private only")
+              roots=[Path("/kaggle/input/models/qwen-lm/qwen-3/transformers/4b-base/1"),Path("/kaggle/input/qwen-3/transformers/4b-base/1")]
+              snapshots=[p for p in roots if (p/"model-00001-of-00003.safetensors").is_file()]
+              assert len(snapshots)==1
+              p=snapshots[0]
+              expected={
+                "model-00001-of-00003.safetensors":"4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241",
+                "model-00002-of-00003.safetensors":"f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826",
+                "model-00003-of-00003.safetensors":"c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965"}
+              for n,h in expected.items():
+                  with (p/n).open("rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==h
+              train=[p for p in [Path("/kaggle/input/competitions/name-that-llm/train.csv"),Path("/kaggle/input/name-that-llm/train.csv")] if p.is_file()]
+              assert len(train)==1
+              assert hashlib.sha256(train[0].read_bytes()).hexdigest()=="40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+              import numpy as np
+              import pandas as pd
+              import torch
+              from sklearn.model_selection import GroupKFold
+              from sklearn.preprocessing import normalize
+              from sklearn.linear_model import LogisticRegression
+              from sklearn.metrics import balanced_accuracy_score,f1_score
+              from sklearn.exceptions import ConvergenceWarning
+              from transformers import AutoTokenizer,AutoModelForCausalLM
+              torch.set_num_threads(2); torch.manual_seed(20261031)
+              assert torch.cuda.is_available() and torch.cuda.device_count()==1
+              assert torch.cuda.get_device_properties(0).total_memory>=14*1024**3
+              data=pd.read_csv(train[0]).sort_values("id").reset_index(drop=True)
+              assert len(data)==2699 and data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[["text","prompt_id","model","id"]].isna().any().any()
+              folds=list(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id))
+              data["fold_id"]=-1
+              for i,(tr,va) in enumerate(folds):
+                  assert set(data.prompt_id.iloc[tr]).isdisjoint(data.prompt_id.iloc[va])
+                  data.loc[va,"fold_id"]=i
+              digest=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert digest=="bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+              y=pd.Categorical(data.model.astype(str),categories=sorted(data.model.astype(str).unique())).codes.astype(int)
+              groups=np.asarray(data.prompt_id)
+              assert np.all(y>=0)
+              tok=AutoTokenizer.from_pretrained(p,local_files_only=True,trust_remote_code=False)
+              xs=[tok(s,add_special_tokens=False,truncation=True,max_length=512).input_ids for s in data.text.astype(str)]
+              assert all(len(x)>0 for x in xs)
+              emit({"stage":"input","rows":len(data),"groups":int(data.prompt_id.nunique()),"classes":int(data.model.nunique()),"fold_sha_verified":True,"train_sha_verified":True,"weights_verified":True})
+              m=AutoModelForCausalLM.from_pretrained(p,local_files_only=True,trust_remote_code=False,device_map={"":0},torch_dtype=torch.float16).eval()
+              assert m.config.hidden_size==2560 and m.config.num_hidden_layers==36
+              for par in m.parameters(): par.requires_grad_(False)
+              last=np.empty((len(xs),2560),dtype=np.float32)
+              mean=np.empty_like(last)
+              order=sorted(range(len(xs)),key=lambda i:len(xs[i]))
+              torch.cuda.reset_peak_memory_stats()
+              t=time.monotonic()
+              pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+              with torch.inference_mode():
+                  for off in range(0,len(order),4):
+                      guard()
+                      ix=order[off:off+4]; n=max(len(xs[i]) for i in ix)
+                      inp=torch.tensor([[pad]*(n-len(xs[i]))+xs[i] for i in ix],device="cuda")
+                      mask=torch.tensor([[0]*(n-len(xs[i]))+[1]*len(xs[i]) for i in ix],device="cuda")
+                      pos=(mask.cumsum(-1)-1).clamp_min(0)
+                      hidden=m.model(input_ids=inp,attention_mask=mask,position_ids=pos,use_cache=False).last_hidden_state.float()
+                      assert torch.isfinite(hidden).all()
+                      last[ix]=hidden[:,-1,:].cpu().numpy()
+                      mean[ix]=(hidden*mask.unsqueeze(-1)).sum(1).div(mask.sum(1,keepdim=True)).cpu().numpy()
+                      assert torch.cuda.max_memory_allocated()<14*1024**3
+                      if off%400==0: emit({"stage":"extract","exposures":off+len(ix),"elapsed_s":round(time.monotonic()-t,3)})
+              emit({"stage":"feature_done","rows":len(xs),"inference_s":round(time.monotonic()-t,3),"peak_allocated_bytes":torch.cuda.max_memory_allocated()})
+              del m,hidden,inp,mask,pos
+              torch.cuda.empty_cache()
+              features={"last":normalize(last),"mean":normalize(mean)}
+              preds={k:np.full(len(y),-1,dtype=int) for k in features}
+              fold_rows=[]
+              for i,(tr,va) in enumerate(folds):
+                  guard()
+                  assert set(y[tr])==set(y[va])==set(range(18))
+                  rec={"fold":i,"rows":len(va),"groups":len(set(groups[va]))}
+                  for k,x in features.items():
+                      model=LogisticRegression(C=10,max_iter=500,solver="lbfgs",random_state=20261031)
+                      with warnings.catch_warnings(record=True) as w:
+                          warnings.simplefilter("always",ConvergenceWarning)
+                          model.fit(x[tr],y[tr])
+                          assert not any(issubclass(v.category,ConvergenceWarning) for v in w),"readout convergence failed"
+                      preds[k][va]=model.predict(x[va])
+                      rec[k+"_ba"]=balanced_accuracy_score(y[va],preds[k][va])
+                      rec[k+"_macro_f1"]=f1_score(y[va],preds[k][va],average="macro")
+                  fold_rows.append(rec); emit({"stage":"fold",**rec})
+              assert all(np.all(z>=0) for z in preds.values())
+              a=preds["last"]==y;b=preds["mean"]==y
+              ba0=balanced_accuracy_score(y,preds["last"]);ba1=balanced_accuracy_score(y,preds["mean"])
+              # Paired group bootstrap using group-by-class outcome counts; no leaked rows.
+              unique=np.unique(groups);counts=np.zeros((len(unique),18));delta=np.zeros_like(counts)
+              for i,g in enumerate(unique):
+                  j=groups==g
+                  counts[i]=np.bincount(y[j],minlength=18)
+                  delta[i]=np.bincount(y[j],weights=b[j].astype(int)-a[j].astype(int),minlength=18)
+              rng=np.random.default_rng(20261031); boot=[]
+              for _ in range(1000):
+                  w=np.bincount(rng.integers(0,len(unique),len(unique)),minlength=len(unique))
+                  denom=w@counts
+                  if np.all(denom>0): boot.append(float(np.mean((w@delta)/denom)))
+              assert len(boot)>=950
+              better=sum(r["mean_ba"]>r["last_ba"] for r in fold_rows)
+              emit({"stage":"final","rows":len(y),"last_ba":ba0,"mean_ba":ba1,"delta_ba":ba1-ba0,"last_macro_f1":f1_score(y,preds["last"],average="macro"),"mean_macro_f1":f1_score(y,preds["mean"],average="macro"),"rescues":int(np.sum(~a&b)),"regressions":int(np.sum(a&~b)),"folds_improved":better,"bootstrap_ci95":[float(v) for v in np.quantile(boot,[.025,.975])],"bootstrap_reps":len(boot),"wall_s":round(time.monotonic()-START,3),"decision":"promote_to_next_independent_validation" if ba1-ba0>=.015 and better>=4 else "reject_mean_increment","official_score_claimed":False})
+          if __name__=="__main__": main()
+          PY
+          cat > launch.py <<'PY'
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl-exp47-frozen-pool-paired-20261221'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          # Exact GGA own-credential receipt 50822459087/156848282817, 8/8 terminal, 0 reserve.
+          receipt=datetime.fromisoformat('2026-12-21T14:28:59.291757+00:00')
+          assert timedelta(0)<=datetime.now(timezone.utc)-receipt<=timedelta(minutes=20),'GGA own-census expired; no launch'
+          print('trusted_gga_receipt=50822459087/156848282817 terminal=8/8',flush=True)
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=80 and day>=180 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=40,max_gpu_device_min=80,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          assert not api.kernels_list(mine=True,search=target.split('/')[1],page_size=30),'previous target exists'
+          # Recheck GGA public workflow inventory immediately before any private write.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA Actions inventory unavailable; no launch'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50822459087 and rs[0]['conclusion']=='success','GGA receipt no longer latest; no launch'
+          assert not any(x['status'] in ('queued','in_progress','waiting','pending','requested') for x in rs),'GGA Actions active; no launch'
+          code=Path('private_model.py').read_text(); compile(code,'ntl47','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL Exp47 Frozen Pool Paired 20261221'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=True;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.machine_shape='NvidiaTeslaT4';req.session_timeout_seconds=2400;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm'];req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1']
+          print('one_write_begin private=true offline=true GPU=T4 cap=2400 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          deadline=time.monotonic()+2580;previous=None
+          allowed={'stage','rows','groups','classes','fold_sha_verified','train_sha_verified','weights_verified','exposures','elapsed_s','inference_s','peak_allocated_bytes','fold','last_ba','mean_ba','last_macro_f1','mean_macro_f1','delta_ba','rescues','regressions','folds_improved','bootstrap_ci95','bootstrap_reps','wall_s','decision','official_score_claimed'}
+          while time.monotonic()<deadline:
+              try: state=read_exact()
+              except Exception as exc:
+                  print('read_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+              if state!=previous: print('native_v1='+state,flush=True);previous=state
+              if state in {'COMPLETE','ERROR','CANCEL_ACKNOWLEDGED','CANCELLED','CANCELED'}:
+                  if state!='COMPLETE': raise SystemExit('native terminal unsuccessful; no repeat')
+                  final=False
+                  for line in read_exact(True):
+                      if not line.startswith('NTL47_AGG '): continue
+                      item=json.loads(line[len('NTL47_AGG '):]);assert isinstance(item,dict) and set(item)<=allowed
+                      assert all(isinstance(v,(int,float,bool,list)) or (k in ('stage','decision') and isinstance(v,str)) for k,v in item.items())
+                      print('verified_aggregate='+json.dumps(item,allow_nan=False),flush=True)
+                      final|=item.get('stage')=='final'
+                  assert final,'no final metrics'
+                  raise SystemExit(0)
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'}, 'unknown state no resave'
+              time.sleep(60)
+          raise SystemExit('deadline no resave')
+          PY
+          python -m py_compile private_model.py launch.py
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Own native census and fresh external receipt plus quota then one private launch
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
