@@ -1,0 +1,386 @@
+name: NTL-P2 Gemini matched vs single scores outside P1 prompts
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl-p2-gemini-pairs.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile private diagnostic and launcher before credentials
+        run: |
+          set -eu
+          cat > pair_probe.py <<'PY'
+          """NTL-P2. Private TRAIN-only diagnostic, no model or example export."""
+          from collections import Counter
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+
+          PAIRS = (("gemini-3.7-flash", "gemini-3.8-flash"), ("glm-5.3", "glm-5.3-flash"))
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+
+          def shape(text):
+              """Fixed dense features. No ID, prompt, model name or lexical classifier."""
+              n = max(1, len(text))
+              patterns = [r"\n", r"\n\s*\n", r"[A-Z]", r"\d", r"\*\*", r"(?m)^\s*[-*+] ",
+                          r"(?m)^\s*\d+[.)] ", r"(?m)^#+ ", r"[“”‘’]", r"[—–]", r"[,;:]",
+                          r"[.!?]", r"[(\[]", r"`", r"\b\w{8,}\b"]
+              return np.array([np.log1p(n)] + [len(re.findall(p, text)) / n for p in patterns])
+
+
+          def fit_direction(train_pairs):
+              """Fit a regularized linear ranker to paired differences on other prompts."""
+              assert len(train_pairs) >= 80
+              d = np.stack([shape(a) - shape(b) for a, b in train_pairs])
+              scale = np.maximum(np.sqrt(np.mean(d*d, axis=0)), 1e-8)
+              z = d / scale
+              # Mirroring each pair with the opposite sign gives the same normal equations.
+              return np.linalg.solve(z.T @ z / len(z) + np.eye(z.shape[1]), z.mean(0)) / scale
+
+
+          def mutual(sim, pred, label, keep):
+              """Match without prompts or truths, abstaining on ties and weak overlap."""
+              idx = np.flatnonzero((pred == label) & keep)
+              if len(idx) < 2:
+                  return []
+              view = sim[np.ix_(idx, idx)].copy()
+              np.fill_diagonal(view, -1)
+              best = view.argmax(axis=1)
+              peak = view.max(axis=1)
+              unique = (view == peak[:, None]).sum(axis=1) == 1
+              return [(int(idx[i]), int(idx[j])) for i, j in enumerate(best)
+                      if i < j and best[j] == i and unique[i] and unique[j] and peak[i] >= .10]
+
+
+          def assign(scores, edges):
+              result = scores > 0
+              for i,j in edges:
+                  if scores[i] != scores[j]:
+                      result[i] = scores[i] > scores[j]
+                      result[j] = scores[j] > scores[i]
+              return result
+
+
+          def compare(texts, scores, group, truth, keep, seed):
+              # No class, prediction, order or prompt key in partner retrieval.
+              x = TfidfVectorizer(ngram_range=(1,2), sublinear_tf=True).fit_transform(texts)
+              edges = mutual((x @ x.T).toarray(), np.zeros(len(scores)), 0, keep)
+              baseline = scores > 0
+              test = assign(scores, edges)
+              assert np.all(test[~keep] == baseline[~keep])
+              gain = (test == truth).astype(int) - (baseline == truth).astype(int)
+              rng = np.random.default_rng(seed)
+              ids = np.array(edges, dtype=int).ravel()
+              shuffled = []
+              for _ in range(500):
+                  random_edges = rng.permutation(ids).reshape(-1,2)
+                  alt = assign(scores, random_edges)
+                  shuffled.append(int((alt == truth).sum() - (baseline == truth).sum()))
+              return gain, len(edges), sum(int(group[i]==group[j]) for i,j in edges), np.array(shuffled)
+
+
+          def analyze(frame, old):
+              a,b = PAIRS[0]
+              seen = frame[frame.id.isin(old)]
+              assert len(old)==len(seen)==540 and seen.prompt_id.nunique()==30
+              pool = frame[~frame.prompt_id.isin(seen.prompt_id) & frame.model.isin([a,b])]
+              assert not pool.duplicated(['prompt_id','model']).any()
+              assert len(pool)==240 and pool.prompt_id.nunique()==120
+              assert set(pool.id).isdisjoint(old)
+              blocks = {'full':[], 'thin':[]}
+              null = {k:np.zeros(500,dtype=int) for k in blocks}
+              total = Counter()
+              out = {}
+              # One deterministic random third of all 240 is set aside from matching only.
+              thin_out = set(np.random.default_rng(51).choice(pool.id.to_numpy(),80,replace=False))
+              for fold in range(5):
+                  tr = pool[pool.fold_id!=fold]
+                  va = pool[pool.fold_id==fold]
+                  assert set(tr.prompt_id).isdisjoint(va.prompt_id)
+                  out[f'fold{fold}_rows'] = len(va)
+                  if not len(va):
+                      out[f'fold{fold}_net'] = 0
+                      continue
+                  training = tr.pivot(index='prompt_id',columns='model',values='text')
+                  direction = fit_direction(list(zip(training[a], training[b])))
+                  midpoint = (np.stack([shape(t) for t in tr.text]) @ direction).mean()
+                  scores = np.stack([shape(t) for t in va.text]) @ direction - midpoint
+                  assert np.isfinite(scores).all()
+                  truth = (va.model==a).to_numpy()
+                  groups = va.prompt_id.to_numpy()
+                  total["base_ok"] += int(((scores>0)==truth).sum())
+                  for name in blocks:
+                      mask = np.ones(len(va),dtype=bool) if name=='full' else ~va.id.isin(thin_out).to_numpy()
+                      gain, count, good, shuffled = compare(va.text.tolist(),scores,groups,truth,mask,20261222+fold)
+                      blocks[name].extend([int(gain[groups==g].sum()) for g in sorted(set(groups))])
+                      total[name+'_links'] += count
+                      total[name+'_same'] += good
+                      total[name+'_rescued'] += int((gain>0).sum())
+                      total[name+'_harmed'] += int((gain<0).sum())
+                      null[name] += shuffled
+                      if name=='full':
+                          out[f'fold{fold}_net'] = int(gain.sum())
+                          total['wins'] += int(gain.sum()>0)
+                  # Retrospective upper reference with known groups, never used to fit or select.
+                  for g in set(groups):
+                      idx = (groups==g)
+                      diff = scores[idx & truth].item() - scores[idx & ~truth].item()
+                      total['true_order_correct'] += int(diff>0)
+                      total['true_order_ties'] += int(diff==0)
+              out.update(total)
+              out['base_ba'] = out['base_ok']/240
+              for name, values in blocks.items():
+                  assert len(values)==120
+                  out[name+'_ba'] = (out['base_ok'] + sum(values))/240
+                  lo,hi = np.quantile(np.random.default_rng(50).choice(values,(4000,120)).sum(1)/240,[.025,.975])
+                  out[name+'_ci_lo'],out[name+'_ci_hi'] = float(lo),float(hi)
+                  out[name+'_shuffle95_net'] = float(np.quantile(null[name],.95))
+                  out[name+'_shuffle_mean_net'] = float(null[name].mean())
+              return out
+
+
+          def main(released):
+              from sklearn.model_selection import GroupKFold
+              import pandas as pd
+              start = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              path, = [p/"name-that-llm/train.csv" for p in roots if (p/"name-that-llm/train.csv").is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==TRAIN_SHA256
+              data=pd.read_csv(path).sort_values('id').reset_index(drop=True)
+              assert len(data)==data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[['text','prompt_id','id','model']].isna().any().any()
+              data['fold_id']=-1
+              for i,(tr,va) in enumerate(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id)):
+                  data.loc[va,"fold_id"]=i
+              digest=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert digest=="bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+              result=analyze(data,set(released))
+              result['seconds']=round(time.monotonic()-start,3)
+              print("P2_AGG " + json.dumps(result,allow_nan=False),flush=True)
+          PY
+          cat > test_pair_probe.py <<'PY'
+          import unittest
+          import json
+
+          import numpy as np
+          import pandas as pd
+          from pair_probe import analyze, assign, PAIRS, mutual
+
+
+          def fixture():
+              cases=[]
+              for i in range(150):
+                  for j,label in enumerate(PAIRS[0] if i>=30 else range(18)):
+                      text=f'topic{i:03} cue{i:03} token{i:03} '+('XYZ!!' if j==0 else 'xyz')
+                      cases.append(dict(id=f'{i}-{j}',model=label,prompt_id=i,text=text,fold_id=i%5))
+              return pd.DataFrame(cases), {r['id'] for r in cases[:540]}
+
+
+          class Checks(unittest.TestCase):
+              def test_one_flip_only_if_needed(self):
+                  scores=np.array([2.,1.,-1.,-2.,3.,-3.,5.,5.])
+                  np.testing.assert_array_equal(assign(scores,[(0,1),(2,3),(4,5),(6,7)]),[1,0,1,0,1,0,1,1])
+
+              def test_abstain(self):
+                  self.assertEqual(mutual(np.ones((3,3)),np.zeros(3),0,np.ones(3,bool)),[])
+                  self.assertEqual(mutual(np.eye(2),np.zeros(2),0,np.ones(2,bool)),[])
+
+              def test_exclusion(self):
+                  x,old=fixture()
+                  x.loc[x.id.isin(old),'text']=None
+                  y=analyze(x,old)
+                  self.assertEqual(y['true_order_correct'],120)
+                  self.assertEqual(y['full_same'],120)
+                  self.assertEqual(y['base_ok'],240)
+                  self.assertLess(y['thin_links'],120)
+                  json.dumps(y,allow_nan=False)
+                  self.assertEqual(sorted(list(y) + ['seconds']), ["base_ba", "base_ok", "fold0_net", "fold0_rows", "fold1_net", "fold1_rows", "fold2_net", "fold2_rows", "fold3_net", "fold3_rows", "fold4_net", "fold4_rows", "full_ba", "full_ci_hi", "full_ci_lo", "full_harmed", "full_links", "full_rescued", "full_same", "full_shuffle95_net", "full_shuffle_mean_net", "seconds", "thin_ba", "thin_ci_hi", "thin_ci_lo", "thin_harmed", "thin_links", "thin_rescued", "thin_same", "thin_shuffle95_net", "thin_shuffle_mean_net", "true_order_correct", "true_order_ties", "wins"])
+
+              def test_bad_group(self):
+                  x,old=fixture()
+                  with self.assertRaises(AssertionError):
+                      analyze(x.iloc[:-1],old)
+
+              def test_variable_topic_length(self):
+                  x,old=fixture()
+                  x['text']=[t.replace(f'{g:03}',str(g)) for g,t in zip(x.prompt_id,x.text)]
+                  y=analyze(x,old)
+                  self.assertEqual(y['true_order_correct'],120)
+                  self.assertGreater(y['full_ba'], y['base_ba'])
+                  self.assertEqual(y['full_harmed'],0)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl-p2-gemini-pairs-cpu-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=4,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          assert not api.kernels_list(mine=True,search=target.split('/')[1],page_size=30),'previous target exists'
+          # No GPU. GGA51 uses only public CPU games in Actions, no native sessions.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50869551612,'GGA changed, reconcile first'
+          assert not any(x['id']!=50869551612 and x['status']!='completed' for x in rs)
+          data=(Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').read_text()
+          code=Path('pair_probe.py').read_text()+'\nmain(json.loads('+repr(data)+'))\n'
+          compile(code,'private_pair_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL P2 Gemini Pairs CPU 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=240;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('machineShape') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and not wire.get('modelDataSources')
+          print('one_write_begin private=true offline=true CPU=true cap=240 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          fields=set(["base_ba", "base_ok", "fold0_net", "fold0_rows", "fold1_net", "fold1_rows", "fold2_net", "fold2_rows", "fold3_net", "fold3_rows", "fold4_net", "fold4_rows", "full_ba", "full_ci_hi", "full_ci_lo", "full_harmed", "full_links", "full_rescued", "full_same", "full_shuffle95_net", "full_shuffle_mean_net", "seconds", "thin_ba", "thin_ci_hi", "thin_ci_lo", "thin_harmed", "thin_links", "thin_rescued", "thin_same", "thin_shuffle95_net", "thin_shuffle_mean_net", "true_order_correct", "true_order_ties", "wins"])
+          deadline=time.monotonic()+660
+          last=None
+          while time.monotonic()<deadline:
+              state=read_exact()
+              if state!=last: print('native_v1='+state,flush=True);last=state
+              if state=='COMPLETE':
+                  for line in read_exact(True):
+                      if not line.startswith('P2_AGG '): continue
+                      a=json.loads(line[7:])
+                      assert set(a)==fields and all(type(v) in (float,int) and math.isfinite(v) for v in a.values())
+                      assert sum(a[f'fold{i}_rows'] for i in range(5))==240
+                      print('P2_RESULT '+json.dumps(a,allow_nan=False),flush=True)
+                      raise SystemExit(0)
+                  raise SystemExit('no aggregate; no resave')
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'},'stop without resave'
+              time.sleep(30)
+          raise SystemExit('unknown completion; reconcile exact V1 only')
+          PY
+          python -m py_compile pair_probe.py test_pair_probe.py launch.py
+      - name: Unit-test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2 pandas==2.2.3
+          python -m unittest -v test_pair_probe
+      - name: Verify pinned public author files without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import os,json,hashlib,urllib.request,re
+          from pathlib import Path
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name,sha):
+              with urllib.request.urlopen(root+name,timeout=25) as r: raw=r.read(524289)
+              assert len(raw)<=524288 and hashlib.sha256(raw).hexdigest()==sha
+              rows=json.loads(raw)['predictions']
+              m={str(x['id']):[str(x['label']),str(x['pred'])] for x in rows}
+              assert len(rows)==len(m)==540 and all(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',z) for k,v in m.items() for z in (k,*v))
+              return m
+          a=get('final_local_seed0.json','05d8a14b86ecc1d7e65b7fcc46d43c25636bbbf9d22ce4ee75c30ce6b7d72470')
+          b=get('final_hub_seed1.json','badd83d53685d1d3b40b76848b9b31e02d61872030ef0e5ff7e1f141e649f984')
+          assert a==b
+          (Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').write_text(json.dumps(sorted(a),separators=(',',':')))
+          PY
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check own terminal census and budget then one private CPU diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
