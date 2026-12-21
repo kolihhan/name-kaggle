@@ -1,0 +1,53 @@
+name: NTL39 final-position objective parity
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl39-last-position-logits.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-v3-public-mechanism
+  cancel-in-progress: false
+jobs:
+  parity:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Repo-wide no overlap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --quiet --disable-pip-version-check torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --quiet --disable-pip-version-check transformers==4.57.1
+      - name: Compare identical custom loss and gradients
+        run: |
+          python - <<'PY'
+          import time, torch
+          from transformers import Qwen3Config,Qwen3ForCausalLM
+          from torch.nn import functional as F
+          torch.manual_seed(42); torch.set_num_threads(2)
+          cfg=Qwen3Config(vocab_size=151936,hidden_size=96,intermediate_size=192,num_hidden_layers=2,num_attention_heads=3,num_key_value_heads=1,head_dim=32,max_position_embeddings=256,tie_word_embeddings=True,attention_dropout=0.,use_cache=False)
+          m=Qwen3ForCausalLM(cfg).eval(); n=96
+          x=torch.arange(2*n).reshape(2,n)%1000+100; am=torch.ones_like(x); am[0,:19]=0; x[0,:19]=0; p=(am.cumsum(-1)-1).clamp_min(0)
+          tags=torch.arange(18)+1000;y=torch.tensor([2,13]); targets=tags[y]
+          def arm(k):
+              m.zero_grad(set_to_none=True); t=time.perf_counter(); out=m(input_ids=x,attention_mask=am,position_ids=p,logits_to_keep=k,use_cache=False).logits
+              z=out[:,-1,:]; loss=F.cross_entropy(z.float(),targets)+F.cross_entropy(z[:,tags].float(),y);loss.backward()
+              g=m.model.layers[0].self_attn.q_proj.weight.grad.detach().clone();return z.detach().clone(),loss.detach().clone(),g,out.shape,time.perf_counter()-t
+          full=arm(0); last=arm(1)
+          assert torch.isfinite(full[2]).all() and full[2].abs().sum()>0
+          for a,b in zip(full[:3],last[:3]): torch.testing.assert_close(a,b,rtol=2e-5,atol=2e-6)
+          assert full[3]==(2,n,151936) and last[3]==(2,1,151936)
+          print('NTL39 parity PASS',full[3],last[3],'loss',float(full[1]),float(last[1]),'max_grad_error',float((full[2]-last[2]).abs().max()),'wall_seconds',full[4],last[4])
+          print('NTL39 planned real shape B4 T512 bf16 full bytes',4*512*151936*2,'last bytes',4*151936*2)
+          PY
