@@ -14,6 +14,23 @@
 - **Experiment.** Reuse only the [NTL19 frozen author diagnostic panel](https://github.com/kolihhan/name-kaggle/actions/runs/50244634792/job/154965194258), 540 rows, 30 complete prompt groups, 210 known errors. Hold fixed vs one added pairwise ranker. Learn the direction of 16 response-shape differences on disjoint TRAIN prompts only. On the 540 infer mutual nearest word 1–2 gram TF-IDF neighbours among identical top-1 labels, similarity ≥0.10, no ties. Flip at most one per pair. True prompt IDs used only for training split and audit. Compare with 500 random re-pairings of the same endpoints by predicted label. Remove a fixed random third from matching as a stress test, retaining baseline decisions elsewhere. Never force a full assignment. No reuse of old sparse classifiers.
 - **Evidence & stop.** Report per pair partner precision, maximum possible rescues, rescues vs regressions and overall paired BA, 4,000 prompt-block resamples conditional on fixed predictions. If total oracle <5, insufficient headroom to cover .008 here. Retain only for independent comparison if full net ≥5, beats 95th percentile of shuffled net, lower 95% BA bound >0 and masked net >0. Else stop this exact intervention. No promotion or extrapolation to Paysis. A scoreless run is inconclusive. Private offline CPU only, ≤240s, no GPU or submission. Reserved one-fold LoRA unchanged, no second launch.
 
+**P1 terminal, STOP the combined rule** · [workflow](https://github.com/kolihhan/name-kaggle/commit/de3e082fc60b6ae3c93c3a06f4c7fe2b05a99603) · [job 157017085445](https://github.com/kolihhan/name-kaggle/actions/runs/50870879519/job/157017085445) · private CPU #153892243 V1 COMPLETE at 02:37 MYT. 5/5 synthetic tests; 50/50 NTL native terminal before launch. Shared GPU 1706.608 min left, reserve 0, paid off, reset Dec 26 08:00 at 02:36, no GPU consumed here. Ledger #60037620 unchanged .752. Measured CPU analysis 1.312 s.
+
+| Reused 540-row DEV | Same-prompt / links | One-flip ceiling | Rescued / harmed | Net vs shuffled mean |
+|---|---:|---:|---:|---:|
+| Gemini Flash | 15/15 | 14 | 12 / 2 | +10 vs +3.002 |
+| GLM | 11/11 | 3 | 1 / 4 | −3 vs −2.322 |
+| Gemini, 1/3 removed | 9/9 | 8 | 6 / 2 | +4 vs +0.344 |
+| GLM, 1/3 removed | 4/4 | 2 | 0 / 3 | −3 vs −2.026 |
+
+Full BA .611111 → .624074 (+7/540 vs shuffle P95 +5), paired prompt 95% interval [−.001852,+.025926] crosses zero. Thinned net +1 vs P95 +1. Real same-prompt neighbours alone do not imply an eligible sibling collision. No post-hoc promotion of Gemini, no new competition submission. Retire the combined gate.
+
+### NTL-P2 · separate mechanism check, manual
+
+- **Question.** Did Gemini benefit from matching topics, or from the individual response signal and complete groups? On historically reused TRAIN only, exclude all 30 P1 evaluation prompts from both sides. Use permanent 5 folds, re-fit the same 16-feature rank direction on remaining fit prompts only. Conditional two-label Gemini 3.7/3.8 Flash development task only. P1 previously used these prompts to fit. No independent validation claim, no reused predictions in training.
+- **Single change.** Baseline uses each score against the midpoint of training-class means. Treatment uses relative order for response-only reciprocal TF-IDF neighbours, threshold .10 as before, fallback to baseline otherwise. Also compare 500 shuffled endpoint matchings, and withhold one random third from matching (same full denominator). True prompt mates diagnostic only, never model inputs. Report BA, 5 fold deltas, paired rescue/regression, inferred partner precision, matched-prompt interval with 4,000 draws, costs.
+- **Stop.** Conditional progress requires ≥4/5 positive fold deltas, lower paired 95% bound >0, net beating shuffled P95 and positive masked net. Otherwise stop this partner rule. On pass only consider an independent strong full-18 control; no model promotion. Private CPU ≤240s, zero GPU, no score/submission. Keep the reserved one-fold job distinct.
+
 ## Previous · Dot V3 · NTL-20261222-0100 · 01:00 MYT
 
 - Task 6b1447d5cd4c8191bf4d4665da20036b; input HEAD 2a5b91ed728474bd97ec219ef9dbeaf5c11a1d16, STATUS blob 339b74f6f02f1e4f1644e248cab5d44cf9fe16af. All-repo latest 10 Actions terminal; original NTL47B #153849313 V1 ERROR with five actual fold records already recovered; no rerun. Last verified official .752 #60037620, prior free 1718.354 min 22:33 (before 47B). Current quota not verified. Existing independent one-fold LoRA alpha0/1 reserved to separate executor, approval/receipt unresolved; do not issue duplicate. Research survey confirms exactly that experiment and per-row private retention/serialization requirements; no new score or compute claim.
