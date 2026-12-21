@@ -1,7 +1,12 @@
 # NTL current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · Dot V3 · NTL-20261221-M2334 · manual reconciliation (no scheduled recount)
+## Current · Dot V3 · NTL-20261222-0000 · 00:00 MYT
+
+- Task 6b1447d5cd4c8191bf4d4665da20036b, input HEAD `d25d4321ca8eb31c57608072b9ee694698bea14a`, STATUS blob `821cc576305bf51b84d4bd1433eeea773ed03c1d`. Original NTL47B #153849313 V1 ERROR; 2699 row inference and five grouped validation folds emitted, final aggregate missing. No restart. Last official .752 #60037620; shared quota last trusted 1718.354 min 22:33 before native run, actual remaining UNKNOWN. GGA48 CPU job terminal success, no new native claim. 
+- **NTL49 evidence recovery:** one exact read-only original V1 output, extract only actual finite numeric per-fold BA/F1, resource aggregate, targeted NumPy JSON TypeError flag; compute unweighted mean of fold scores and count improved folds. Cannot infer pooled BA, paired rescues/regressions or bootstrap without original row predictions. If fewer than 4/5 improved reject prereg gate regardless of pooled result; otherwise still no promotion without complete pooled paired evidence. No rerun, no GPU, no submission. Original exact outcome not inferred from status.
+
+## Previous · Dot V3 · NTL-20261221-M2334 · manual reconciliation (no scheduled recount)
 
 - [Exact NTL47B terminal job](https://github.com/kolihhan/name-kaggle/actions/runs/50823266479/job/156851089961): own census 50/50 terminal, GGA own receipt 8/8, free 1718.354min, reserve0, paid=false at 22:33 MYT; official .752 #60037620 COMPLETE. Save accepted 22:33:20 kernel 153849313 V1; QUEUED → RUNNING at 22:47:22 → ERROR at 22:59:23 MYT. No paired aggregate or score. Actual private experiment launch but technical failure, not scientific negative. No repeat 47B, same version frozen. GPU exact consumption UNKNOWN. 
 - Next read exact original V1 terminal output once with allowlisted stage, error class and known source line index only (no raw text, labels, test data, secret); use trusted Actions to determine whether mount/hash, inference, memory, cap or readout failed; then change mechanism or rectify a verified engineering cause rather than rerun blindly.
