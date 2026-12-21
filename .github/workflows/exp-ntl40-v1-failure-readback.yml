@@ -1,0 +1,95 @@
+name: NTL40 exact V1 failure diagnosis
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl40-v1-failure-readback.yml']
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  diagnosis:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Same repo no overlap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          done
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read original V1 output once
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import json,re,subprocess,math
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          target='kolihhan/ntl-exp40-qwen-real-timing-20261221'
+          r=ApiListKernelSessionOutputRequest()
+          r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+          print('read_only_original kernel_id=153789465 version=1 ref='+target,flush=True)
+          with api.build_kaggle_client() as c:
+              try: raw=c.kernels.kernels_api_client.list_kernel_session_output(r).log or ''
+              except Exception as e:
+                  print('exact_output_read_failed='+type(e).__name__,flush=True);raise SystemExit(2)
+          try: events=json.loads(raw)
+          except ValueError: events=None
+          if isinstance(events,list):
+              raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name') in ('stdout','stderr'))
+          # Never emit arbitrary raw logs or competition content. Return only
+          # own predetermined milestones, categories, source line numbers and safe known messages.
+          signals={
+              'weight_hash_verified':'exact_author_weight_hashes_verified=true',
+              'weight_hash_mismatch':'author weight hash mismatch',
+              'mount_missing':'exact Kaggle variant mount missing',
+              'official_hash_mismatch':'official train hash mismatch',
+              'fold_mismatch':'fold fingerprint mismatch',
+              'runtime_cap':'preflight arm runtime cap',
+              'nonfinite_grad':'nonfinite gradient',
+              'out_of_memory':'CUDA out of memory',
+              'dependency_missing':'ModuleNotFoundError',
+              'bad_import':'ImportError',
+              'missing_file':'FileNotFoundError',
+              'type_error':'TypeError:',
+              'attribute_error':'AttributeError:',
+              'runtime_error':'RuntimeError:',
+              'value_error':'ValueError:',
+              'assertion':'AssertionError',
+              'transformers':'transformers.',
+              'bitsandbytes':'bitsandbytes',
+              'peft':'peft.',
+              'kernel_exit':'Killed'
+          }
+          print('diagnostic_signals='+json.dumps({k:(v in raw) for k,v in signals.items()}),flush=True)
+          frames=re.findall(r'File "[^"\n]*/(?:__notebook__|script|private_model)\.py", line (\d+)',raw)
+          if not frames: frames=re.findall(r'(?:Cell In\[\d+\], line |<ipython-input[^>]*>.*?line )(\d+)',raw)
+          print('own_source_line_numbers='+json.dumps([int(x) for x in frames[-12:]]),flush=True)
+          for name in re.findall(r"No module named ['\"]([A-Za-z0-9_.]+)['\"]",raw):
+              if name.split('.')[0] in {'torch','transformers','peft','bitsandbytes','sklearn','pandas','numpy','accelerate'}: print('missing_known_package='+name)
+          for line in raw.splitlines():
+              try: obj=json.loads(line)
+              except ValueError: continue
+              if isinstance(obj,dict) and (obj.get('source_sha256_verified') is True or 'timed_batches_per_arm' in obj or obj.get('no_predictions_or_scores') is True):
+                  print('verified_aggregate='+json.dumps(obj,allow_nan=False),flush=True)
+          q=api.quota_view().gpu_quota
+          assert q is not None
+          print('paid_scaling='+str(q.is_pay_to_scale_enabled),flush=True)
+          r=subprocess.run(['kaggle','quota','--format','json'],capture_output=True,text=True,timeout=20)
+          assert r.returncode==0
+          gpu=[x for x in json.loads(r.stdout) if x.get('resource')=='GPU']
+          assert len(gpu)==1
+          print('gpu_receipt='+json.dumps({k:gpu[0].get(k) for k in ('remaining','total','refreshAt')}),flush=True)
+          print('readback_finished_no_native_write=true',flush=True)
+          PY
