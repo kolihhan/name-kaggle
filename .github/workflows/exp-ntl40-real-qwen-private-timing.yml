@@ -1,0 +1,141 @@
+name: NTL40 real private Qwen paired timing
+# 2026-12-21 MYT; real TRAIN only, fixed matched grouped folds; two objectives.
+# No submission. Stop if weights not exact, dependency/runtime failure, or quota uncertain.
+# Prerequisite NTL45B 50767918981: 50 owned competition refs terminal, no other runs,
+# official 0.752, no receipts today, no paid scaling, 28.92h free. 
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl40-real-qwen-private-timing.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  model:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 36
+    steps:
+      - name: Fail closed after trusted clearance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?created=%3E2026-12-21T09%3A16%3A07Z&per_page=100" --jq '.workflow_runs[].id')
+          for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+          echo "no intervening repository launch since NTL45B"
+      - name: Compile private notebook before injecting credentials
+        run: |
+          set -eu
+          python - <<'PY'
+          from pathlib import Path
+          code="\"\"\"NTL40: private official-TRAIN-only Qwen3 tag objective budget preflight.\n\nRun only in an authorized isolated private environment with a pinned local\nQwen3-4B-Base snapshot and free GPU. Never emit examples, IDs, labels or\npredictions; no upload, download, save, submission or external data access.\n\"\"\"\nimport argparse, hashlib, json, math, os, random, time\nfrom pathlib import Path\n\nMODEL_REVISION = \"906bfd4b4dc7f14ee4320094d8b41684abff8539\"\nTRAIN_SHA = \"40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707\"\nFOLD_SHA = \"bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d\"\nSEED = 20261031\nMAX_LEN = 512\nBATCH = 4\nEPOCHS = 3\nALPHAS = (0., 1.)\nWARMUP = 3\nMEASURE = 10\n\ndef serialise(tok, text):\n    # Preserve task suffix even when a long answer is truncated; keep only\n    # response text, never prompt_id, label or metadata as model input.\n    suffix = tok(\"\\nSource:\", add_special_tokens=False).input_ids\n    body = tok(text, add_special_tokens=False).input_ids\n    return body[: MAX_LEN - len(suffix)] + suffix\n\ndef tags(tok):\n    prefix = tok(\"\\nSource:\", add_special_tokens=False).input_ids\n    out = []\n    for char in \"ABCDEFGHIJKLMNOPQR\":\n        one = tok(\" \"+char, add_special_tokens=False).input_ids\n        both = tok(\"\\nSource: \"+char, add_special_tokens=False).input_ids\n        if len(one) != 1 or both != prefix + one:\n            raise ValueError(\"invalid source tag boundary\")\n        out.append(one[0])\n    if len(set(out)) != 18:\n        raise ValueError(\"nonunique tags\")\n    return out\n\ndef paired_batches(indices, length, seed):\n    # Same fixed ordered batches for both objectives; grouping nearby lengths\n    # within shuffled windows avoids excessive padding without changing rows.\n    order = list(indices)\n    random.Random(seed).shuffle(order)\n    result = []\n    for off in range(0, len(order), BATCH*32):\n        chunk = sorted(order[off:off+BATCH*32], key=lambda i: length[i])\n        result.extend(chunk[j:j+BATCH] for j in range(0, len(chunk), BATCH))\n    return result\n\ndef main():\n    p=argparse.ArgumentParser(description=__doc__)\n    p.add_argument(\"--train\", type=Path, required=True)\n    p.add_argument(\"--model-snapshot\", type=Path, required=True)\n    p.add_argument(\"--daily-free-min\", type=float, required=True)\n    args=p.parse_args()\n    if os.environ.get(\"KAGGLE_IS_COMPETITION_RERUN\"):\n        raise SystemExit(\"private-only\")\n    if not args.model_snapshot.is_dir(): raise SystemExit(\"mounted model missing\")\n    expected={\n        \"model-00001-of-00003.safetensors\":\"4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241\",\n        \"model-00002-of-00003.safetensors\":\"f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826\",\n        \"model-00003-of-00003.safetensors\":\"c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965\",\n    }\n    for name, digest in expected.items():\n        with (args.model_snapshot/name).open(\"rb\") as f:\n            assert hashlib.file_digest(f,\"sha256\").hexdigest()==digest, \"author weight hash mismatch\"\n    print(\"exact_author_weight_hashes_verified=true\",flush=True)\n    if not math.isfinite(args.daily_free_min) or args.daily_free_min <= 0:\n        raise SystemExit(\"confirmed free quota required\")\n    if hashlib.sha256(args.train.read_bytes()).hexdigest() != TRAIN_SHA:\n        raise SystemExit(\"official train hash mismatch\")\n    import numpy as np\n    import pandas as pd\n    import torch\n    from sklearn.model_selection import GroupKFold\n    from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig\n    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training\n    from torch.nn import functional as F\n    assert torch.cuda.is_available() and torch.cuda.device_count()==1\n    assert torch.cuda.get_device_properties(0).total_memory >= 14*1024**3\n    data=pd.read_csv(args.train).sort_values(\"id\").reset_index(drop=True)\n    assert len(data)==2699 and data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18\n    assert not data[[\"text\",\"prompt_id\",\"model\",\"id\"]].isna().any().any()\n    folds=list(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id))\n    data[\"fold_id\"]=-1\n    for fold,(tr,va) in enumerate(folds):\n        assert set(data.prompt_id.iloc[tr]).isdisjoint(data.prompt_id.iloc[va])\n        data.loc[va,\"fold_id\"]=fold\n    fingerprint=hashlib.sha256(\"\\n\".join(f\"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}\" for r in data.itertuples(index=False)).encode()).hexdigest()\n    assert fingerprint==FOLD_SHA, \"fold fingerprint mismatch\"\n    tok=AutoTokenizer.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False)\n    tag_ids=tags(tok)\n    labels={s:i for i,s in enumerate(sorted(data.model.astype(str).unique()))}\n    y=[labels[s] for s in data.model.astype(str)]\n    xs=[serialise(tok,s) for s in data.text.astype(str)]\n    lengths=[len(x) for x in xs]\n    plans=[paired_batches(tr,lengths,SEED+fold+epoch*100) for fold,(tr,_) in enumerate(folds) for epoch in range(EPOCHS)]\n    train_exposures=2*sum(len(b) for plan in plans for b in plan)\n    total_steps=2*sum(len(plan) for plan in plans)\n    padded=2*sum(max(lengths[i] for i in b)*len(b) for plan in plans for b in plan)\n    fixed=MAX_LEN*train_exposures\n    assert train_exposures==64776\n    print(json.dumps({\"folds\":5,\"train_rows\":2699,\"prompt_groups\":150,\"classes\":18,\"train_exposures\":train_exposures,\"optimizer_steps\":total_steps,\"fixed_padding_tokens\":fixed,\"bucket_padding_tokens\":padded,\"padded_token_ratio\":padded/fixed,\"source_sha256_verified\":True,\"fold_sha256_verified\":True},allow_nan=False),flush=True)\n    # Actual duration measured by exact plan strata (length bucket and batch size).\n    # Use all 15 training plans in counts. Two deterministic representatives per\n    # observed stratum, warmup separate. Project using step counts, not rank sampling.\n    from collections import defaultdict\n    strata=defaultdict(list)\n    for p0 in plans:\n        for b in p0:\n            key=(len(b), (max(lengths[i] for i in b)-1)//128)\n            strata[key].append(b)\n    samples=[]\n    for key, members in sorted(strata.items()):\n        ordered=sorted(members,key=lambda b:max(lengths[i] for i in b))\n        for j in sorted(set([len(ordered)//4, 3*len(ordered)//4])):\n            samples.append((key,ordered[j]))\n    assert set(key for key,b in samples)==set(strata)\n    plan=[(None,b) for _,b in samples[:WARMUP]]+samples\n    print(json.dumps({\"strata\":len(strata),\"timed_batches_per_arm\":len(samples),\"full_steps_per_arm\":sum(map(len,strata.values()))}),flush=True)\n    def load_model():\n        torch.manual_seed(SEED)\n        torch.cuda.manual_seed_all(SEED)\n        m=AutoModelForCausalLM.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False,device_map={\"\":0},quantization_config=BitsAndBytesConfig(load_in_4bit=True,bnb_4bit_quant_type=\"nf4\",bnb_4bit_use_double_quant=True,bnb_4bit_compute_dtype=torch.float16),torch_dtype=torch.float16)\n        assert m.config.vocab_size==151936 and m.config.hidden_size==2560\n        m.config.use_cache=False\n        m=prepare_model_for_kbit_training(m,use_gradient_checkpointing=True)\n        return get_peft_model(m,LoraConfig(r=16,lora_alpha=32,lora_dropout=0.,target_modules=\"all-linear\",task_type=\"CAUSAL_LM\")).train()\n    results=[]\n    for alpha in ALPHAS:\n        start=time.perf_counter()\n        m=load_model()\n        optim=torch.optim.AdamW((p for p in m.parameters() if p.requires_grad),lr=2e-4)\n        tids=torch.tensor(tag_ids,device=\"cuda\")\n        scaler=torch.amp.GradScaler(\"cuda\")\n        wall=defaultdict(list); steps=0\n        torch.cuda.reset_peak_memory_stats()\n        for k,(key,b) in enumerate(plan):\n            n=max(lengths[i] for i in b)\n            pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id\n            inp=torch.tensor([[pad]*(n-lengths[i])+xs[i] for i in b],device=\"cuda\")\n            am=torch.tensor([[0]*(n-lengths[i])+[1]*lengths[i] for i in b],device=\"cuda\")\n            pos=(am.cumsum(-1)-1).clamp_min(0)\n            target=torch.tensor([y[i] for i in b],device=\"cuda\")\n            torch.cuda.synchronize()\n            t=time.perf_counter()\n            optim.zero_grad(set_to_none=True)\n            with torch.autocast(\"cuda\",dtype=torch.float16):\n                z=m(input_ids=inp,attention_mask=am,position_ids=pos,logits_to_keep=1,use_cache=False).logits[:,-1,:].float()\n                loss=F.cross_entropy(z,tids[target])+alpha*F.cross_entropy(z[:,tids],target)\n            assert torch.isfinite(loss)\n            scaler.scale(loss).backward()\n            scaler.unscale_(optim)\n            grad=torch.nn.utils.clip_grad_norm_([p for p in m.parameters() if p.requires_grad],1.)\n            assert torch.isfinite(grad), \"nonfinite gradient\"\n            scaler.step(optim); scaler.update()\n            torch.cuda.synchronize()\n            if k>=WARMUP:\n                wall[key].append(time.perf_counter()-t); steps+=len(b)\n            if time.perf_counter()-start > min(args.daily_free_min*60/4, 650):\n                raise SystemExit(\"preflight arm runtime cap\")\n        assert set(wall)==set(strata) and steps>0\n        projected=sum(len(strata[k])*sum(v)/len(v) for k,v in wall.items())\n        results.append({\"alpha\":alpha,\"seconds_per_exposure\":sum(map(sum,wall.values()))/steps,\"projected_train_seconds\":projected,\"measured_exposures\":steps,\"peak_allocated_bytes\":torch.cuda.max_memory_allocated(),\"elapsed_sec\":time.perf_counter()-start})\n        del m,optim,scaler,z,loss,inp,am,pos,target,tids\n        torch.cuda.empty_cache()\n    # 20% headroom and 5-fold paired exposure only; full validation time\n    # remains an additional required allocation, not inferred from this probe.\n    projected=sum(r[\"projected_train_seconds\"] for r in results)/60\n    print(json.dumps({\"arms\":results,\"paired_train_projected_minutes\":projected,\"fits_80pct_of_day\":projected<=args.daily_free_min*.8,\"validation_and_setup_not_included\":True,\"no_predictions_or_scores\":True},allow_nan=False),flush=True)\n\nif __name__==\"__main__\":\n    import sys\n    os.environ[\"CUDA_VISIBLE_DEVICES\"]=\"0\"\n    roots=[Path(\"/kaggle/input/models/qwen-lm/qwen-3/transformers/4b-base/1\"),Path(\"/kaggle/input/qwen-3/transformers/4b-base/1\")]\n    snapshots=[p for p in roots if (p/\"model-00001-of-00003.safetensors\").is_file()]\n    assert len(snapshots)==1, \"exact Kaggle variant mount missing\"\n    train=[p for p in [Path(\"/kaggle/input/competitions/name-that-llm/train.csv\"),Path(\"/kaggle/input/name-that-llm/train.csv\")] if p.is_file()]\n    assert len(train)==1\n    sys.argv=[\"ntl40\",\"--train\",str(train[0]),\"--model-snapshot\",str(snapshots[0]),\"--daily-free-min\",\"173\"]\n    main()\n"
+          compile(code,'ntl40-real','exec')
+          Path('private_model.py').write_text(code)
+          PY
+      - name: Install trusted pinned client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Fresh budget and one private native launch
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          set -eu
+          umask 077
+          python -u - <<'PY'
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0,"trusted cli read failed"
+              return r.stdout.strip()
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False
+          quota=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(quota)==1
+          f=quota[0]; now=datetime.now(timezone.utc); reset=datetime.fromisoformat(f['refreshAt'])
+          remaining=float(f['remaining'].removesuffix('h'))
+          daymin=remaining*60/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert math.isfinite(daymin) and daymin>=300 and remaining>=1
+          # Conservative worst case 30 minutes ×2 T4. Day budget per utilized device ≤173 minutes.
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining*60,reset=reset.isoformat(),daily_share_min=daymin,max_wall_min=30,max_gpu_device_min=60,paid_scaling=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']
+          assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          title='NTL Exp40 Qwen Real Timing 20261221'
+          target='kolihhan/ntl-exp40-qwen-real-timing-20261221'
+          # The exact pre-existing target must be absent; no repeat launch.
+          assert not api.kernels_list(mine=True,search='ntl-exp40-qwen-real-timing-20261221',page_size=30),'prior target exists'
+          code=Path('private_model.py').read_text()
+          compile(code,'ntl40-real','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title=title
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}], 'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python'; req.kernel_type='notebook'
+          req.enable_gpu=True; req.enable_tpu=False; req.enable_internet=False; req.is_private=True
+          req.machine_shape='NvidiaTeslaT4'
+          req.session_timeout_seconds=1800
+          req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json())
+          assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1']
+          print('one_write_begin private=true offline=true GPU=T4 cap=1800 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True)
+                  raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json())
+          print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower()
+          canonical=re.sub(r'^(?:https://(?:www\\.)?kaggle\\.com)?/?code/','',canonical).strip('/')
+          if canonical not in (target,target.split('/')[-1]):
+              print('ref_changed_reconcile_by_owned_title_no_resave',flush=True)
+              raise SystemExit(2)
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  service=c.kernels.kernels_api_client
+                  if not output: return service.get_kernel_session_status(r).status.name
+                  raw=service.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list):
+                  raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          deadline=time.monotonic()+1980; previous=None
+          while time.monotonic()<deadline:
+              try: state=read_exact()
+              except Exception as exc:
+                  print('read_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+              if state!=previous: print('native_v1='+state,flush=True);previous=state
+              if state in {'COMPLETE','ERROR','CANCEL_ACKNOWLEDGED','CANCELLED','CANCELED'}:
+                  if state!='COMPLETE': raise SystemExit('native terminal unsuccessful; no repeat')
+                  for line in read_exact(True):
+                      if line.strip()=='exact_author_weight_hashes_verified=true': print(line,flush=True)
+                      try: item=json.loads(line)
+                      except ValueError: continue
+                      if isinstance(item,dict) and (item.get('source_sha256_verified') is True or 'timed_batches_per_arm' in item or item.get('no_predictions_or_scores') is True):
+                          print('verified_aggregate='+json.dumps(item,allow_nan=False),flush=True)
+                  raise SystemExit(0)
+              if state not in {'QUEUED','RUNNING','PENDING','INITIALIZING'}: raise SystemExit('unknown state no resave')
+              time.sleep(60)
+          raise SystemExit('deadline no resave')
+          PY
