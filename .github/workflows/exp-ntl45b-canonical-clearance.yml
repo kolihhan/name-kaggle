@@ -1,0 +1,153 @@
+name: NTL45B compiled canonical native clearance and offline model source
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl45b-canonical-clearance.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do
+              if [ "$id" != "$GITHUB_RUN_ID" ]; then echo "another_active_run=$id"; exit 1; fi
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare and compile script without credentials
+        run: |
+          set -eu
+          umask 077
+          cat > clearance.py <<'PY'
+          import csv, hashlib, io, json, math, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiListKernelSessionOutputRequest, ApiGetKernelSessionStatusRequest
+          )
+          slug='ntl-exp40-tag-budget-20261221'
+          target='kolihhan/'+slug
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          catalog={}
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              for entry in response.kernels or []:
+                  catalog[normalize(entry)]=str(entry.title)
+              refs.update(catalog)
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          assert target not in refs, 'prior_kernel_no_restart'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          # Follow this accepted V1 only. Never issue another write.
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+          def read_exact(ref, output=False):
+              req = ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              req.user_name, req.kernel_slug, req.version_label = *ref.split('/'), 'v1'
+              with api.build_kaggle_client() as client:
+                  svc = client.kernels.kernels_api_client
+                  if not output:
+                      return svc.get_kernel_session_status(req).status.name
+                  raw = svc.list_kernel_session_output(req).log or ''
+              try:
+                  events = json.loads(raw)
+              except ValueError:
+                  events = None
+              if isinstance(events, list):
+                  raw = ''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+
+          previous = 'kolihhan/ntl-exp24-logratio-20261220'
+          assert read_exact(previous)=='COMPLETE', 'prior_exact_v1_no_longer_confirmed'
+          assert set(refs) and all(v.startswith('kolihhan/') for v in refs)
+          assert all(t!='NTL Exp40 Tag Budget 20261221' for t in catalog.values())
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              pending=[(ref,s) for ref,s in pool.map(state,sorted(refs-{previous})) if s not in terminal]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+str(len(pending)),flush=True)
+          assert not pending,'same_competition_kernel_inflight_or_unknown'
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          quota=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(quota)==1 and quota[0].get('refreshAt'), 'quota_reset_unknown'
+          f=quota[0]
+          now=datetime.now(timezone.utc)
+          reset=datetime.fromisoformat(f['refreshAt'])
+          assert now < reset and isinstance(f.get('remaining'),str), 'quota_window_unknown'
+          remaining=float(f['remaining'].removesuffix('h'))
+          assert math.isfinite(remaining) and remaining>=0 and f['remaining'].endswith('h')
+          print('prelaunch_budget='+json.dumps(dict(time=now.isoformat(),remaining=f['remaining'],total=f['total'],reset=reset.isoformat(),daily_gpu_h=round(remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),2),allocated_gpu_h=0,paid_scaling=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          for receipt in ('60037620','59899802'):
+              rows=[r for r in ledger if r.get('ref')==receipt]
+              assert len(rows)==1,'known_official_receipt_unavailable'
+              receipt_state=str(rows[0].get('status','')).rsplit('.',1)[-1].upper()
+              assert receipt_state in {'PENDING','COMPLETE','COMPLETED','ERROR','FAILED','RUNNING','SUBMITTED','CANCELLED'},'unknown_receipt_state'
+              score=str(rows[0].get('publicScore') or '')
+              assert not score or re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',score), 'non_numeric_score'
+              print('official_'+receipt+'='+receipt_state+' public='+score,flush=True)
+          from datetime import timedelta
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          day_receipts=[]
+          for row in ledger:
+              t=datetime.fromisoformat(row['date'].replace('Z','+00:00'))
+              t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(row['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:
+                  day_receipts.append(row['ref'])
+          print('myt_day_receipts='+json.dumps(day_receipts),flush=True)
+          # Public model metadata: do not download assets or print raw response.
+          instances=api.model_instances_list('qwen-lm/qwen-3',page_size=100)
+          records=[json.loads(x.to_json()) for x in instances.instances or []]
+          print('qwen3_instances='+json.dumps([{'slug':r.get('slug') or r.get('instanceSlug'),'framework':r.get('framework'),'version':r.get('versionNumber'),'license':r.get('licenseName')} for r in records]),flush=True)
+          print('qwen3_instance_count='+str(len(records))+' next_page='+str(bool(instances.next_page_token)),flush=True)
+          matches=[r for r in records if str(r.get('slug') or r.get('instanceSlug') or '').lower()=='4b-base']
+          print('qwen3_4b_base_matches='+str(len(matches)),flush=True)
+          if matches:
+              ref='qwen-lm/qwen-3/transformers/4b-base'
+              versions=api.model_instance_versions_list(ref,page_size=20)
+              print('qwen3_4b_base_versions='+json.dumps([{'version':json.loads(v.to_json()).get('versionNumber'),'license':json.loads(v.to_json()).get('licenseName')} for v in versions.version_list or []]),flush=True)
+          print('NTL45B clearance complete: read only; no launch, no submission, no data download')
+          PY
+          python -m py_compile clearance.py
+      - name: Reconcile canonical native state and public base asset
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u clearance.py
