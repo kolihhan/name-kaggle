@@ -1,0 +1,78 @@
+name: NTL59 external public model-source panel qualification
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl59-external-metadata-intake.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other_runs=0"
+            done
+          done
+      - name: Qualify external public data source (metadata columns only)
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          python -m pip install --quiet huggingface_hub==0.34.4 pandas==2.2.3 pyarrow==18.1.0 requests==2.32.4
+          cat > intake.py <<'PY'
+          import json,re,itertools,hashlib
+          from pathlib import Path
+          import requests,pandas as pd
+          from huggingface_hub import hf_hub_download
+          REPO="anonymousfileupload/divdata"
+          r=requests.get("https://huggingface.co/api/datasets/"+REPO,timeout=20);r.raise_for_status();d=r.json()
+          sha=d["sha"];assert re.fullmatch(r"[a-f0-9]{40}",sha)
+          assert not d.get("private") and not d.get("gated")
+          assert "license:cc-by-4.0" in d.get("tags",[]) or d.get("cardData",{}).get("license")=="cc-by-4.0"
+          print("SOURCE_REVISION "+sha+" license=cc-by-4.0",flush=True)
+          files={x["rfilename"] for x in d["siblings"]}
+          def read_file(name,cols):
+              assert name in files
+              p=hf_hub_download(REPO,name,repo_type="dataset",revision=sha,token=False)
+              print("SOURCE_FILE "+name+" bytes="+str(Path(p).stat().st_size)+" sha256="+hashlib.file_digest(open(p,"rb"),"sha256").hexdigest(),flush=True)
+              return pd.read_parquet(p,columns=cols)
+          a=read_file("agents.parquet",["run_id","agent_id","model","persona"])
+          p=read_file("posts.parquet",["run_id","agent_id","model","post_id"])
+          assert not a.duplicated(["run_id","agent_id"]).any()
+          assert not p.duplicated(["run_id","post_id"]).any()
+          assert p.model.notna().all() and a.model.notna().all()
+          # Source provenance string only; do not print persona or post content.
+          assert all(re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,120}",str(x)) for x in pd.concat([p.model,a.model]).unique())
+          a=a.dropna(subset=["persona"]).copy()
+          a["persona_hash"]=a.persona.map(lambda x:hashlib.sha256(str(x).strip().encode()).hexdigest())
+          a=a.drop(columns="persona")
+          p=p.merge(a,on=["run_id","agent_id","model"],how="inner",validate="many_to_one")
+          print("POSTED_ROWS "+str(len(p))+" model_counts="+json.dumps(p.model.value_counts().to_dict()),flush=True)
+          names=["gemini-3.7-flash","gemini-3.8-flash","claude-fable-5","glm-5.3","gpt-5.6-luna","gpt-5.6-terra","glm-5.3-flash"]
+          print("EXACT_TARGET_SUFFIX_COUNTS "+json.dumps({n:int(p.model.str.lower().str.split("/").str[-1].eq(n).sum()) for n in names}),flush=True)
+          variants=sorted(x for x in p.model.unique() if re.fullmatch(r"(?i)(?:Qwen/)?Qwen3-(?:0\.6|1\.7|4|8|14|32)B",x))
+          result=[]
+          for left,right in itertools.combinations(variants,2):
+              z=p[p.model.isin([left,right])]
+              counts=z.model.value_counts().to_dict()
+              g=z.groupby(["run_id","persona_hash"]).model.nunique()
+              matched=g[g==2].reset_index()
+              runs=matched.run_id.nunique()
+              out={"left":left,"right":right,"posts":[int(counts[left]),int(counts[right])],"matched_run_persona":int(len(matched)),"matched_runs":int(runs),"gate":bool(len(matched)>=30 and runs>=10 and min(counts.values())>=100)}
+              result.append(out)
+          print("QWEN_SIZE_PAIRS "+json.dumps(result),flush=True)
+          PY
+          python -m py_compile intake.py
+          python -u intake.py
