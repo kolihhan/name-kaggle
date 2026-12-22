@@ -3,6 +3,10 @@
 
 ## Current · Dot V3 · NTL-20261222-1900 · 19:00 MYT
 
+### NTL60 corrected evaluation · native v1 accepted 2026-12-22 19:57 MYT
+
+[Launcher 51051221501](https://github.com/kolihhan/name-kaggle/actions/runs/51051221501) succeeded. Exact private native ID **154077776 v1**, kolihhan/ntl60-p0-p2-targeted-rectangles-20261222, QUEUED on acceptance. Do not save again. Supersedes failed 154055675. Same fold 0 and objectives. Evaluation casts adapter inputs to FP32, smoke-tests the held-out forward before training and verifies private adapter safetensors checkpoints before each validation. Geometry and synthetic readout passed. Preflight 1662.939 min remaining, day share 415.735, paid=false, 120min wall / 240 device-min cap. Read only exact terminal aggregates NTL60_P0, NTL60_BUDGET_STOP, NTL60_AGGREGATE, EVAL_SMOKE_OK, ADAPTER_CHECKPOINT_OK. No submission.
+
 ### NTL57b terminal evidence · 2026-12-22 19:31 MYT
 
 [Exact private v1 readback](https://github.com/kolihhan/name-kaggle/actions/runs/51046145594) returned ERROR for 154055675. The [diagnostic and CPU regression test](https://github.com/kolihhan/name-kaggle/actions/runs/51046325837) confirmed a dtype mismatch on the adapter evaluation path after P0 finished 1,620 steps, 6,477 exposures in 2,495.8s. No OOM or deadline exception. No P0 validation BA or P2 result. Actual same-prompt counts in pair order were [120,60,120,59], [120,60,120,59], [120,59,120,60]. Free balance 1662.94 minutes, paid disabled, .752 unchanged. No resave. For a separate corrected run, cast adapter input to FP32 in evaluation before the first linear operation, preserve training autocast, smoke-test held-out inference before training, and checkpoint private adapters before evaluation. Synthetic CPU test passed. No GPU rerun launched by the check.
