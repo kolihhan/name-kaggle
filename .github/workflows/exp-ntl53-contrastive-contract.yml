@@ -1,0 +1,142 @@
+name: NTL53 contrastive objective contract and fresh public asset discovery
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl53-contrastive-contract.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Assert no competing repo workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+            done
+          done
+          echo "repo_active_other=0"
+      - name: Test future contrastive objective on authored tensors only
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          cat > ntl53_objective.py <<'PY'
+          import torch
+          import torch.nn.functional as F
+          def objective(reps,logits,labels,prompts,beta=0.1,tau=0.1):
+              # CE identical across arms. Prompt identity is only used in training masks.
+              ce=F.cross_entropy(logits.float(),labels)
+              if beta==0:return ce,0
+              z=F.normalize(reps.float(),dim=-1);scores=z@z.T/tau
+              eye=torch.eye(len(labels),dtype=torch.bool,device=labels.device)
+              same_y=labels[:,None]==labels[None,:]
+              same_p=prompts[:,None]==prompts[None,:]
+              positives=same_y&~same_p
+              negatives=~same_y&same_p
+              valid=positives.any(1)&negatives.any(1)
+              if not valid.any():return ce,0
+              # Masked log-ratio: admit only known cross-prompt positives and same-prompt negatives.
+              den=scores.masked_fill(~(positives|negatives),float("-inf"))
+              num=scores.masked_fill(~positives,float("-inf"))
+              loss=(torch.logsumexp(den[valid],1)-torch.logsumexp(num[valid],1)).mean()
+              return ce+beta*loss,int(valid.sum())
+          def tests():
+              # Four inputs with same-label cross-topic and different-label within topic.
+              y=torch.tensor([0,1,0,1]);p=torch.tensor([0,0,1,1])
+              good=torch.tensor([[1.,0.],[0.,1.],[1.,0.],[0.,1.]],requires_grad=True)
+              bad=torch.tensor([[1.,0.],[1.,0.],[0.,1.],[0.,1.]],requires_grad=True)
+              logits=torch.zeros(4,2,requires_grad=True)
+              base,_=objective(good,logits,y,p,0.0)
+              v,n=objective(good,logits,y,p)
+              w,nw=objective(bad,logits,y,p)
+              assert n==nw==4 and float(v)<float(w) and abs(float(base)-.693147)<1e-5
+              w.backward();assert torch.isfinite(bad.grad).all() and bad.grad.abs().sum()>0
+              # Permutation and arbitrary renumbering equivalence.
+              perm=torch.tensor([2,0,3,1])
+              q,_=objective(bad[perm],logits[perm],y[perm],10+p[perm])
+              assert torch.allclose(q,w)
+              alone,c=objective(bad[:1],logits[:1],y[:1],p[:1])
+              assert c==0 and torch.isfinite(alone)
+              no_pos,c=objective(bad,torch.zeros(4,4),torch.arange(4),p)
+              assert c==0 and torch.isfinite(no_pos)
+              print("NTL53_OBJECTIVE "+str({"valid_anchors":n,"cross_entropy":float(base),"correct_geometry":float(v),"topic_only_geometry":float(w),"finite_gradient":True,"permutation_invariant":True,"singleton_safe":True}),flush=True)
+          if __name__=="__main__":tests()
+          PY
+          python -m py_compile ntl53_objective.py
+          python ntl53_objective.py
+      - name: Install pinned Kaggle API
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Read recent competitive public notebook metadata and original official ledger only
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv, io, json, re, subprocess
+          from datetime import datetime, timezone
+          from kaggle import api
+          from kaggle.api.kaggle_api_extended import ApiGetKernelRequest
+          import hashlib
+          quota=api.quota_view().gpu_quota
+          assert quota is not None and quota.is_pay_to_scale_enabled is False, 'free_allowance_not_verified'
+          print("NTL33_QUOTA "+json.dumps({"observed_at":datetime.now(timezone.utc).isoformat(),"used_min":quota.time_used.total_seconds()/60,"allowed_min":quota.total_time_allowed.total_seconds()/60,"paid":False}))
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=60)
+              if r.returncode: raise RuntimeError('read_only_cli_failed')
+              return r.stdout
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          matched=[r for r in ledger if r.get('ref')=='60037620']
+          assert len(matched)==1,"original_receipt_unknown"
+          r=matched[0]
+          print("NTL33_ORIGINAL "+json.dumps({"ref":r.get("ref"),"status":r.get("status"),"publicScore":r.get("publicScore")}))
+          found={}
+          for order in ('dateRun','voteCount'):
+              response=api.kernels_list_with_response(competition='name-that-llm',sort_by=order,page_size=100)
+              if response is None or not response.kernels: raise RuntimeError("empty_public_listing_"+order)
+              count=0
+              for entry in response.kernels:
+                  d=json.loads(entry.to_json())
+                  ref=str(d.get("ref") or getattr(entry,"ref",""))
+                  title=str(d.get("title") or getattr(entry,"title",""))
+                  count+=1
+                  # Titles are hints, never official scores. No source executed or hidden information read.
+                  if not ref or not title: continue
+                  score_hint=re.search(r"(?<![0-9])0[.\-](?:75[2-9]|7[6-9][0-9]|8[0-9][0-9])(?![0-9])",title)
+                  if not score_hint: continue
+                  found[ref]={"ref":ref,"title":title,"lastRunTime":str(d.get("lastRunTime") or ""),"votes":d.get("totalVotes"),"score_verified":False}
+              print("NTL33_QUERY "+json.dumps({"sort":order,"rows":count}))
+          for ref,row in sorted(found.items()): print("NTL53_CANDIDATE "+json.dumps(row,ensure_ascii=False))
+          # Only inspect newly observed competitive titles, max four diverse authors.
+          cutoff="2026-12-21T00:00"
+          seen=set();selected=[]
+          for ref,row in sorted(found.items(),key=lambda kv:kv[1]['lastRunTime'],reverse=True):
+              owner=ref.split('/')[0]
+              if row["lastRunTime"]<cutoff or owner in seen or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",ref):continue
+              seen.add(owner);selected.append(ref)
+              if len(selected)==4:break
+          for ref in selected:
+              req=ApiGetKernelRequest(); req.user_name,req.kernel_slug=ref.split("/")
+              try:
+                  with api.build_kaggle_client() as client:
+                      res=client.kernels.kernels_api_client.get_kernel(req)
+              except Exception as exc:
+                  print("NTL53_META_FAILED "+json.dumps({"ref":ref,"type":type(exc).__name__}));continue
+              m=res.metadata
+              if getattr(m,"ref",None)!=ref or getattr(m,"is_private",True):
+                  print("NTL53_META_FAILED "+json.dumps({"ref":ref,"reason":"identity"}));continue
+              meta={"ref":ref,"kernel_id":getattr(m,"id",None),"version":getattr(m,"current_version_number",None),"license":getattr(m,"license_name",None),"script_sha256":hashlib.sha256(res.blob.source.encode()).hexdigest(),"score_verified":False}
+              for k in ("model_data_sources","dataset_data_sources","kernel_data_sources","competition_data_sources"):
+                  meta[k]=sorted({v for v in getattr(m,k,[]) if isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9._/-]{1,180}",v)})
+              print("NTL53_META "+json.dumps(meta,default=str))
+          print("NTL53_SELECTED "+json.dumps(selected))
+          print("NTL33_HEALTH "+json.dumps({"unique_title_hints":len(found),"official_result_claim":False,"source_execution":False}))
+          PY
