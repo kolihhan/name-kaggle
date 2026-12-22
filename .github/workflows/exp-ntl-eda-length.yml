@@ -1,0 +1,321 @@
+name: NTL TRAIN short response diagnostic with two-way fixed effects
+# H: shorter answers have higher error even after controlling for prompt and model differences.
+# E: post-hoc diagnostic on the same exposed Sangram Rout 30 x 18 author prediction panel.
+# Compare raw vs prompt-and-label-demeaned error slope per doubling of characters. Check word count,
+# leave-one-model-out, leave-one-prompt-out and 3000 whole-prompt bootstrap resamples.
+# Decision: prioritize a short-text slice only if adjusted char upper 95% < 0 and word slope < 0
+# with no sign reversal on dropping any model. No causal or new leaderboard evidence.
+# Stop on alignment or pin drift, concurrent run, unknown free budget or private CPU 240s timeout.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl-eda-length.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile private diagnostic and launcher before credentials
+        run: |
+          set -eu
+          cat > pair_probe.py <<'PY'
+          """NTL EDA. Private TRAIN-only diagnostic, no model or example export."""
+          from collections import Counter
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+
+          PAIRS = (("gemini-3.7-flash", "gemini-3.8-flash"), ("glm-5.3", "glm-5.3-flash"))
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+
+          def demean(x):
+              return x-x.mean(0)-x.mean(1,keepdims=True)+x.mean()
+
+          def beta(x,y):
+              dx=demean(x)
+              dy=demean(y)
+              return float((dx*dy).sum()/np.maximum((dx*dx).sum(),1e-10))
+
+          def pool_stats(x,y):
+              q=np.quantile(x,[.25,.5,.75])
+              short=(x<=q[0]).astype(float)
+              long=(x>q[2]).astype(float)
+              b=beta(x,y)
+              raw=float(((x-x.mean())*(y-y.mean())).sum()/max(((x-x.mean())**2).sum(),1e-10))
+              nwin=nloss=ntie=0
+              for i in range(len(y)):
+                  inside=x[i,:,None]<x[i,None,:]
+                  nwin+=int((inside & (y[i,:,None]>y[i,None,:])).sum())
+                  nloss+=int((inside & (y[i,:,None]<y[i,None,:])).sum())
+                  ntie+=int((inside & (y[i,:,None]==y[i,None,:])).sum())
+              lo=[]; loo=[]
+              for i in range(x.shape[1]):
+                  lo.append(beta(np.delete(x,i,1),np.delete(y,i,1)))
+              for i in range(len(y)):
+                  loo.append(beta(np.delete(x,i,0),np.delete(y,i,0)))
+              rng=np.random.default_rng(12222026)
+              boots=[]
+              for ix in rng.integers(len(x),size=(3000,len(x))):
+                  boots.append(beta(x[ix],y[ix]))
+              cuts=np.quantile(boots,[.025,.975])
+              return dict(raw=raw,adj=b,low=float(cuts[0]),high=float(cuts[1]),
+                          drop_label_max=max(lo),drop_label_min=min(lo),drop_prompt_max=max(loo),
+                          short_wrong=nwin,long_wrong=nloss,equal_outcome=ntie,
+                          short_count=int(short.sum()),long_count=int(long.sum()),
+                          short_err=int((short*y).sum()),long_err=int((long*y).sum()))
+
+          def analyze(data,released):
+              p=data[data.id.astype(str).isin(released)].sort_values(['prompt_id','model'])
+              assert len(released)==len(p)==540 and p.prompt_id.nunique()==30
+              assert p.groupby('prompt_id').model.nunique().min()==18
+              assert all(released[str(i)][0]==m for i,m in zip(p.id,p.model))
+              y=p.model.to_numpy().reshape(30,18)
+              assert np.all(y==y[:1])
+              z=np.asarray([released[str(i)][1] for i in p.id]).reshape(30,18)
+              assert set(z.ravel())<=set(y.ravel())
+              err=(z!=y).astype(float)
+              # For one released source only. Model and prompt are nuisance effects, not predictive inputs.
+              c=p.text.str.len().to_numpy().reshape(30,18)
+              w=p.text.str.split().str.len().to_numpy().reshape(30,18)
+              out=dict(panel=540,wrong=int(err.sum()),prompts=len(c),classes=c.shape[1])
+              for name,arr in [('chars',c),('words',w)]:
+                  assert (arr>0).all()
+                  v=pool_stats(np.log2(arr),err)
+                  out.update({name+'_'+k:round(a,7) if isinstance(a,float) else a for k,a in v.items()})
+              out['c25'],out['c75']=map(float,np.quantile(c,[.25,.75]))
+              # Aggregate the previously unmatched family prefix, never emit a label or raw row.
+              f=np.array([a.lower().startswith('qwen') for a in y[0]])
+              out['qwen_n']=int(f.sum()*len(y))
+              out['qwen_err']=int(err[:,f].sum())
+              for name,mask in [('short',c<=out['c25']),('long',c>out['c75'])]:
+                  out[name+'_prompts']=int(mask.any(1).sum())
+                  out[name+'_labels']=int(mask.any(0).sum())
+                  out[name+'_max_label']=int(mask.sum(0).max())
+              return out
+
+
+          def main(released):
+              from sklearn.model_selection import GroupKFold
+              import pandas as pd
+              start = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              path, = [p/"name-that-llm/train.csv" for p in roots if (p/"name-that-llm/train.csv").is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==TRAIN_SHA256
+              data=pd.read_csv(path).sort_values('id').reset_index(drop=True)
+              assert len(data)==data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[['text','prompt_id','id','model']].isna().any().any()
+              data['fold_id']=-1
+              for i,(tr,va) in enumerate(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id)):
+                  data.loc[va,"fold_id"]=i
+              digest=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert digest=="bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+              result=analyze(data,released)
+              result['seconds']=round(time.monotonic()-start,3)
+              print("LENGTH_A " + json.dumps(result,allow_nan=False),flush=True)
+          PY
+          cat > test_pair_probe.py <<'PY'
+          from pair_probe import beta,demean,analyze,pool_stats
+          import numpy as np
+          import pandas as pd
+          import unittest
+
+          def fake():
+              rows=[];p={}
+              for i in range(30):
+                  for j in range(18):
+                      idx=f"r{i}_{j}"
+                      rows.append([idx,i,f"m{j}",'z '*(1+i*j+i+j)])
+                      p[idx]=[f"m{j}",f"m{(j+1)%18}" if j<7 else f"m{j}"]
+              return pd.DataFrame(rows,columns=['id','prompt_id','model','text']),p
+          class Controlled(unittest.TestCase):
+              def test_additive(self):
+                  z=np.arange(54).reshape(6,9)
+                  self.assertTrue(np.allclose(demean(z),0))
+              def test_known_negative_effect(self):
+                  x=np.random.default_rng(5).normal(size=(10,8))
+                  y=3*np.arange(10)[:,None]-0.2*x+np.arange(8)
+                  self.assertAlmostEqual(beta(x,y),-.2)
+              def test_composition_only(self):
+                  r=analyze(*fake())
+                  self.assertEqual(r['wrong'],210)
+                  self.assertEqual(r['chars_adj'],0)
+                  self.assertEqual(r['chars_low'],0)
+              def test_alignment(self):
+                  data,p=fake()
+                  p['r3_2'][0]='bad'
+                  with self.assertRaises(AssertionError): analyze(data,p)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl-eda-length-cpu-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=4,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          assert not api.kernels_list(mine=True,search=target.split('/')[1],page_size=30),'previous target exists'
+          # No GPU. Independent EDA only. Verify no concurrent runs.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50953429082,'GGA changed, reconcile first'
+          assert not any(x['status']!='completed' for x in rs)
+          data=(Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').read_text()
+          code=Path('pair_probe.py').read_text()+'\nmain(json.loads('+repr(data)+'))\n'
+          compile(code,'private_pair_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL EDA Length CPU 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=240;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('machineShape') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and not wire.get('modelDataSources')
+          print('one_write_begin private=true offline=true CPU=true cap=240 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          fields=set(["c25", "c75", "chars_adj", "chars_drop_label_max", "chars_drop_label_min", "chars_drop_prompt_max", "chars_equal_outcome", "chars_high", "chars_long_count", "chars_long_err", "chars_long_wrong", "chars_low", "chars_raw", "chars_short_count", "chars_short_err", "chars_short_wrong", "classes", "long_labels", "long_max_label", "long_prompts", "panel", "prompts", "qwen_err", "qwen_n", "seconds", "short_labels", "short_max_label", "short_prompts", "words_adj", "words_drop_label_max", "words_drop_label_min", "words_drop_prompt_max", "words_equal_outcome", "words_high", "words_long_count", "words_long_err", "words_long_wrong", "words_low", "words_raw", "words_short_count", "words_short_err", "words_short_wrong", "wrong"])
+          deadline=time.monotonic()+660
+          last=None
+          while time.monotonic()<deadline:
+              state=read_exact()
+              if state!=last: print('native_v1='+state,flush=True);last=state
+              if state=='COMPLETE':
+                  for line in read_exact(True):
+                      if not line.startswith('LENGTH_A '): continue
+                      a=json.loads(line.split(' ',1)[1])
+                      assert set(a)==fields and all(type(v) in (float,int) and math.isfinite(v) for v in a.values())
+                      assert a['prompts']==30 and a['classes']==18 and a['panel']==540 and a['wrong']==210
+                      for i in range(0,len(fields),36):
+                          print('LENGTH_RESULT '+json.dumps({k:a[k] for k in sorted(fields)[i:i+36]},allow_nan=False),flush=True)
+                      raise SystemExit(0)
+                  raise SystemExit('no aggregate; no resave')
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'},'stop without resave'
+              time.sleep(30)
+          raise SystemExit('unknown completion; reconcile exact V1 only')
+          PY
+          python -m py_compile pair_probe.py test_pair_probe.py launch.py
+      - name: Unit-test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2 pandas==2.2.3
+          python -m unittest -v test_pair_probe
+      - name: Verify pinned public author files without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import os,json,hashlib,urllib.request,re
+          from pathlib import Path
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name,sha):
+              with urllib.request.urlopen(root+name,timeout=25) as r: raw=r.read(524289)
+              assert len(raw)<=524288 and hashlib.sha256(raw).hexdigest()==sha
+              rows=json.loads(raw)['predictions']
+              m={str(x['id']):[str(x['label']),str(x['pred'])] for x in rows}
+              assert len(rows)==len(m)==540 and all(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',z) for k,v in m.items() for z in (k,*v))
+              return m
+          a=get('final_local_seed0.json','05d8a14b86ecc1d7e65b7fcc46d43c25636bbbf9d22ce4ee75c30ce6b7d72470')
+          b=get('final_hub_seed1.json','badd83d53685d1d3b40b76848b9b31e02d61872030ef0e5ff7e1f141e649f984')
+          assert a==b
+          (Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').write_text(json.dumps(a,separators=(',',':')))
+          PY
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check own terminal census and budget then one private CPU diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
