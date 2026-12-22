@@ -1,0 +1,419 @@
+name: NTL TRAIN profile and exposed 18-way retrieval audit
+# H: same-prompt recovery overstates exact sibling pairing. Prompt variation can dominate visible style.
+# E: TRAIN only, no classifier. Fixed five prompt splits. In each fold rank text overlap with all labels,
+# then score same-prompt @1 and @17 vs exact Flash/GLM partner rank. No IDs or true labels for retrieval.
+# Profile complete prompt x model grid and tally within/cross-family hard errors on the prior public
+# Sangram Rout Ministral 540 diagnostic panel. Evaluate broad-pair and same-prediction reciprocal links.
+# Decision: <80% true Flash pair coverage in broad mutual edges rejects assuming clean pair inputs.
+# Prioritize within-family diagnostics only if >50% errors stay within. No tuning or test access.
+# Stop on pin/alignment drift, concurrent run, invalid budget, or 240s private CPU limit. No submission.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl-eda-profile.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile private diagnostic and launcher before credentials
+        run: |
+          set -eu
+          cat > pair_probe.py <<'PY'
+          """NTL EDA. Private TRAIN-only diagnostic, no model or example export."""
+          from collections import Counter
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+
+          PAIRS = (("gemini-3.7-flash", "gemini-3.8-flash"), ("glm-5.3", "glm-5.3-flash"))
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+
+          def shape(text):
+              """Fixed dense features. No ID, prompt, model name or lexical classifier."""
+              n = max(1, len(text))
+              patterns = [r"\n", r"\n\s*\n", r"[A-Z]", r"\d", r"\*\*", r"(?m)^\s*[-*+] ",
+                          r"(?m)^\s*\d+[.)] ", r"(?m)^#+ ", r"[“”‘’]", r"[—–]", r"[,;:]",
+                          r"[.!?]", r"[(\[]", r"`", r"\b\w{8,}\b"]
+              return np.array([np.log1p(n)] + [len(re.findall(p, text)) / n for p in patterns])
+
+
+          def mutual(sim, pred, label, keep):
+              """Match without prompts or truths, abstaining on ties and weak overlap."""
+              idx = np.flatnonzero((pred == label) & keep)
+              if len(idx) < 2:
+                  return []
+              view = sim[np.ix_(idx, idx)].copy()
+              np.fill_diagonal(view, -1)
+              best = view.argmax(axis=1)
+              peak = view.max(axis=1)
+              unique = (view == peak[:, None]).sum(axis=1) == 1
+              return [(int(idx[i]), int(idx[j])) for i, j in enumerate(best)
+                      if i < j and best[j] == i and unique[i] and unique[j] and peak[i] >= .10]
+
+
+          def overlap(texts):
+              x = TfidfVectorizer(ngram_range=(1,2), sublinear_tf=True).fit_transform(texts)
+              sim = (x @ x.T).toarray()
+              np.fill_diagonal(sim, -1.)
+              return sim
+
+          def parts(m):
+              m=np.asarray(m,float)
+              v=float(m.var())
+              return [round(float(m.mean(axis=k).var())/v,5) if v>0 else 0. for k in (1,0)]
+
+          def edges(sim, eligible):
+              # The mask can use hard predictions, never a true model or prompt ID.
+              return mutual(sim, eligible, True, np.ones(len(sim),bool))
+
+          def screen(sim, groups, y, pred, pair):
+              pool=np.isin(pred,pair)
+              true=np.isin(y,pair)
+              sw=true & pool & (y!=pred)
+              n=sum(set(pair).issubset(set(y[pool & (groups==g)])) for g in set(groups))
+              out=dict(pool=int(pool.sum()),intruder=int((pool & ~true).sum()),lost=int((true & ~pool).sum()),
+                       both=int(n),errors=int((true & (pred!=y)).sum()),swaps=int(sw.sum()))
+              for pre,links in [('wide',edges(sim,pool)), ('same',sum([edges(sim,pred==l) for l in pair],[]))]:
+                  same=[(i,j) for i,j in links if groups[i]==groups[j]]
+                  proper=[(i,j) for i,j in same if {y[i],y[j]}==set(pair)]
+                  out[pre+'_links']=len(links)
+                  out[pre+'_prompt']=len(same)
+                  out[pre+'_proper']=len(proper)
+                  out[pre+'_fixable']=sum(int(sw[i])+int(sw[j]) for i,j in proper)
+                  out[pre+'_at_risk']=sum(int(y[i]==pred[i])+int(y[j]==pred[j]) for i,j in links)
+              return out
+
+          def panel_stats(pan, pred):
+              y=pan.model.to_numpy()
+              g=pan.prompt_id.to_numpy()
+              wrong=y!=pred
+              o=dict(panel=len(y),wrong=int(wrong.sum()))
+              def family(a):
+                  return np.array([x.lower().split('-')[0] for x in a])
+              fam=family(y)
+              within=fam==family(pred)
+              o['within']=int((wrong & within).sum())
+              for name in ('gemini','glm','gpt','claude','kimi','qwen'):
+                  m=fam==name
+                  o[name+'_n']=int(m.sum())
+                  o[name+'_inside']=int((m & wrong & within).sum())
+                  o[name+'_cross']=int((m & ~within).sum())
+              # All mutually linked hard-prediction collisions across the 18 classes.
+              sim=overlap(pan.text.to_list())
+              links=[(i,j) for a in sorted(set(pred)) for i,j in edges(sim,pred==a)]
+              o['collisions']=len(links)
+              o['same_prompt']=sum(int(g[i]==g[j]) for i,j in links)
+              o['exactly_one_wrong']=sum(int(wrong[i]!=wrong[j]) for i,j in links)
+              o['both_wrong']=sum(int(wrong[i] and wrong[j]) for i,j in links)
+              o['can_fix_one']=sum(int(wrong[i] or wrong[j]) for i,j in links)
+              o['caught_errors']=sum(int(wrong[i])+int(wrong[j]) for i,j in links)
+              for name,pair in zip(('flash','glmp','solterra'),PAIRS+(('gpt-5.6-sol','gpt-5.6-terra'),)):
+                  o[name+'_truth']=int(np.isin(y,pair).sum())
+                  o.update({name+'_'+k:v for k,v in screen(sim,g,y,pred,pair).items()})
+              # Sizes by population length quartiles within the exposed author panel, held out of training.
+              lengths=pan.text.str.len().to_numpy()
+              z=np.searchsorted(np.quantile(lengths,[.25,.50,.75]),lengths)
+              for i in range(4):
+                  o[f'len{i}_n']=int((z==i).sum())
+                  o[f'len{i}_err']=int(((z==i)&wrong).sum())
+              return o
+
+          def retrieve(sub):
+              # Fold-local, text-only, transductive EDA. Use truth only after ranking.
+              y=sub.model.to_numpy()
+              g=sub.prompt_id.to_numpy()
+              sim=overlap(sub.text.to_list())
+              nn=(-sim).argsort(axis=1,kind='stable')[:,:17]
+              shared=g[nn]==g[:,None]
+              o=Counter(rows=len(y),nn1=int(shared[:,0].sum()),nn17=int(shared.sum()),
+                        full17=int((shared.sum(axis=1)==17).sum()))
+              # Exact opposite as a probe. Pessimistic tie handling at all cutoffs.
+              for prefix,pair in zip(('flash','glmp'),PAIRS):
+                  a,b=pair
+                  for i in np.flatnonzero(np.isin(y,pair)):
+                      other=np.flatnonzero((g==g[i]) & (y== (a if y[i]==b else b)))
+                      if len(other)!=1: continue
+                      rank=int((sim[i]>=sim[i,other[0]]).sum())
+                      o[prefix+'_queries']+=1
+                      for k in (1,5,17):
+                          o[prefix+'_r'+str(k)]+=int(rank<=k)
+              return o
+
+          def describe(data):
+              sizes=data.groupby('prompt_id').model.agg(['size','nunique'])
+              full=sizes.index[(sizes['size']==18) & (sizes['nunique']==18)]
+              n=data.text.str.len()
+              o=dict(n=len(n),complete=len(full),prompts=len(sizes),labels=data.model.nunique(),
+                     repeats=int(n.size-data.text.nunique()))
+              for name,x in [('chars',n),('words',data.text.str.split().str.len())]:
+                  for p in (10,50,90):
+                      o[name+str(p)]=float(x.quantile(p/100))
+              # Complete prompt-by-label grid only, giving each cell identical weight.
+              d=data[data.prompt_id.isin(full)].sort_values(['prompt_id','model'])
+              z=np.stack([shape(t) for t in d.text]).reshape(len(full),18,-1)
+              classes=sorted(d.model.unique())
+              for name,i in [('loglen',0),('newlines',1),('numbers',4),('bold',5),('bullets',6),
+                             ('headers',8),('quotes',9),('dashes',10),('punct',11),('backtick',13)]:
+                  v=z[:,:,i]
+                  o[name+'_topic'],o[name+'_model']=parts(v)
+                  diff=v[:,classes.index(PAIRS[0][1])]-v[:,classes.index(PAIRS[0][0])]
+                  o[name+'_gt']=int((diff>0).sum())
+                  o[name+'_lt']=int((diff<0).sum())
+              return o
+
+          def analyze(data,released):
+              o=describe(data)
+              cnt=Counter()
+              for f in sorted(set(data.fold_id)):
+                  cnt.update(retrieve(data[data.fold_id==f]))
+              o.update(cnt)
+              pan=data[data.id.astype(str).isin(released)].copy()
+              pan['sort']=pan.id.astype(str)
+              pan=pan.sort_values('sort')
+              assert len(released)==len(pan)==540 and pan.prompt_id.nunique()==30
+              assert pan.groupby('prompt_id').model.nunique().min()==18
+              assert all(released[r.sort][0]==r.model for r in pan.itertuples(index=False))
+              pred=np.asarray([released[i][1] for i in pan['sort']])
+              assert set(pred)<=set(data.model)
+              o.update(panel_stats(pan,pred))
+              assert o['wrong']==210 and o['rows']==o['n']
+              return o
+
+
+          def main(released):
+              from sklearn.model_selection import GroupKFold
+              import pandas as pd
+              start = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              path, = [p/"name-that-llm/train.csv" for p in roots if (p/"name-that-llm/train.csv").is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest()==TRAIN_SHA256
+              data=pd.read_csv(path).sort_values('id').reset_index(drop=True)
+              assert len(data)==data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[['text','prompt_id','id','model']].isna().any().any()
+              data['fold_id']=-1
+              for i,(tr,va) in enumerate(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id)):
+                  data.loc[va,"fold_id"]=i
+              digest=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert digest=="bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+              result=analyze(data,released)
+              result['seconds']=round(time.monotonic()-start,3)
+              print("EDA_A " + json.dumps(result,allow_nan=False),flush=True)
+          PY
+          cat > test_pair_probe.py <<'PY'
+          import unittest
+          import pandas as pd
+          import numpy as np
+          from pair_probe import analyze, parts, edges, screen, PAIRS
+          def fake():
+              names=[s for p in PAIRS for s in p]+['gpt-5.6-sol','gpt-5.6-terra']+[f'claude-z{i}' for i in range(12)]
+              rows=[]; public={}
+              for i in range(150):
+                  for j,l in enumerate(names):
+                      if i==149 and j==17: continue
+                      k=f'row-{i}-{j}'
+                      text=(f'prompt{i} cue{i} shared{i} unique{j} ' + ('**hi**\n' if j%2 else ''))
+                      rows.append((k,i,l,text,i%5))
+                      if i<30: public[k]=[l,names[(j+1)%18] if j<7 else l]
+              return pd.DataFrame(rows,columns=['id','prompt_id','model','text','fold_id']), public
+          class Diagnostic(unittest.TestCase):
+              def test_grid(self):
+                  self.assertEqual(parts([[1,1],[2,2]]),[1,0])
+                  self.assertEqual(parts([[1,2],[1,2]]),[0,1])
+                  self.assertEqual(parts([[0,1],[1,0]]),[0,0])
+              def test_tie_and_threshold(self):
+                  self.assertFalse(edges(np.ones((3,3)),np.ones(3,bool)))
+                  self.assertFalse(edges(np.eye(2),np.ones(2,bool)))
+              def test_contamination(self):
+                  y=np.array(['a','c','a','b'])
+                  p=np.array(['a','a','b','b'])
+                  z=np.kron(np.eye(2),np.ones((2,2)))
+                  d=screen(z,np.array([0,0,1,1]),y,p,('a','b'))
+                  self.assertEqual((d['same_links'],d['same_prompt'],d['same_proper'],d['same_fixable']),(2,2,1,1))
+              def test_pipeline(self):
+                  data,public=fake()
+                  d=analyze(data,public)
+                  self.assertEqual((d['complete'],d['wrong'],d['flash_queries'],d['nn1']),(149,210,300,2699))
+                  self.assertEqual(d['full17'],149*18)
+                  self.assertEqual(d['flash_r17'],300)
+                  self.assertEqual(d['flash_r1'],0)
+                  self.assertEqual(d['flash_both'],0)
+              def test_reject_misalignment(self):
+                  data,public=fake()
+                  public['row-0-0'][0]='bad'
+                  with self.assertRaises(AssertionError): analyze(data,public)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl-eda-profile-cpu-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=4,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          assert not api.kernels_list(mine=True,search=target.split('/')[1],page_size=30),'previous target exists'
+          # No GPU. GGA diagnostic uses only public CPU browser replays. Verify no concurrent runs.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50953429082,'GGA changed, reconcile first'
+          assert not any(x['status']!='completed' for x in rs)
+          data=(Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').read_text()
+          code=Path('pair_probe.py').read_text()+'\nmain(json.loads('+repr(data)+'))\n'
+          compile(code,'private_pair_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL EDA Profile CPU 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=240;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('machineShape') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and not wire.get('modelDataSources')
+          print('one_write_begin private=true offline=true CPU=true cap=240 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          fields=set(["backtick_gt", "backtick_lt", "backtick_model", "backtick_topic", "bold_gt", "bold_lt", "bold_model", "bold_topic", "both_wrong", "bullets_gt", "bullets_lt", "bullets_model", "bullets_topic", "can_fix_one", "caught_errors", "chars10", "chars50", "chars90", "claude_cross", "claude_inside", "claude_n", "collisions", "complete", "dashes_gt", "dashes_lt", "dashes_model", "dashes_topic", "exactly_one_wrong", "flash_both", "flash_errors", "flash_intruder", "flash_lost", "flash_pool", "flash_queries", "flash_r1", "flash_r17", "flash_r5", "flash_same_at_risk", "flash_same_fixable", "flash_same_links", "flash_same_prompt", "flash_same_proper", "flash_swaps", "flash_truth", "flash_wide_at_risk", "flash_wide_fixable", "flash_wide_links", "flash_wide_prompt", "flash_wide_proper", "full17", "gemini_cross", "gemini_inside", "gemini_n", "glm_cross", "glm_inside", "glm_n", "glmp_both", "glmp_errors", "glmp_intruder", "glmp_lost", "glmp_pool", "glmp_queries", "glmp_r1", "glmp_r17", "glmp_r5", "glmp_same_at_risk", "glmp_same_fixable", "glmp_same_links", "glmp_same_prompt", "glmp_same_proper", "glmp_swaps", "glmp_truth", "glmp_wide_at_risk", "glmp_wide_fixable", "glmp_wide_links", "glmp_wide_prompt", "glmp_wide_proper", "gpt_cross", "gpt_inside", "gpt_n", "headers_gt", "headers_lt", "headers_model", "headers_topic", "kimi_cross", "kimi_inside", "kimi_n", "labels", "len0_err", "len0_n", "len1_err", "len1_n", "len2_err", "len2_n", "len3_err", "len3_n", "loglen_gt", "loglen_lt", "loglen_model", "loglen_topic", "n", "newlines_gt", "newlines_lt", "newlines_model", "newlines_topic", "nn1", "nn17", "numbers_gt", "numbers_lt", "numbers_model", "numbers_topic", "panel", "prompts", "punct_gt", "punct_lt", "punct_model", "punct_topic", "quotes_gt", "quotes_lt", "quotes_model", "quotes_topic", "qwen_cross", "qwen_inside", "qwen_n", "repeats", "rows", "same_prompt", "seconds", "solterra_both", "solterra_errors", "solterra_intruder", "solterra_lost", "solterra_pool", "solterra_same_at_risk", "solterra_same_fixable", "solterra_same_links", "solterra_same_prompt", "solterra_same_proper", "solterra_swaps", "solterra_truth", "solterra_wide_at_risk", "solterra_wide_fixable", "solterra_wide_links", "solterra_wide_prompt", "solterra_wide_proper", "within", "words10", "words50", "words90", "wrong"])
+          deadline=time.monotonic()+660
+          last=None
+          while time.monotonic()<deadline:
+              state=read_exact()
+              if state!=last: print('native_v1='+state,flush=True);last=state
+              if state=='COMPLETE':
+                  for line in read_exact(True):
+                      if not line.startswith('EDA_A '): continue
+                      a=json.loads(line.split(' ',1)[1])
+                      assert set(a)==fields and all(type(v) in (float,int) and math.isfinite(v) for v in a.values())
+                      assert a['rows']==a['n']==2699 and a['panel']==540 and a['wrong']==210
+                      for i in range(0,len(fields),36):
+                          print('EDA_RESULT '+json.dumps({k:a[k] for k in sorted(fields)[i:i+36]},allow_nan=False),flush=True)
+                      raise SystemExit(0)
+                  raise SystemExit('no aggregate; no resave')
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'},'stop without resave'
+              time.sleep(30)
+          raise SystemExit('unknown completion; reconcile exact V1 only')
+          PY
+          python -m py_compile pair_probe.py test_pair_probe.py launch.py
+      - name: Unit-test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2 pandas==2.2.3
+          python -m unittest -v test_pair_probe
+      - name: Verify pinned public author files without credentials
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import os,json,hashlib,urllib.request,re
+          from pathlib import Path
+          root='https://huggingface.co/sangramrout/ministral3-8b-name-that-llm/raw/debd296bfc4091a43c5bde00905206c2805e47eb/final/eval_check/'
+          def get(name,sha):
+              with urllib.request.urlopen(root+name,timeout=25) as r: raw=r.read(524289)
+              assert len(raw)<=524288 and hashlib.sha256(raw).hexdigest()==sha
+              rows=json.loads(raw)['predictions']
+              m={str(x['id']):[str(x['label']),str(x['pred'])] for x in rows}
+              assert len(rows)==len(m)==540 and all(re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',z) for k,v in m.items() for z in (k,*v))
+              return m
+          a=get('final_local_seed0.json','05d8a14b86ecc1d7e65b7fcc46d43c25636bbbf9d22ce4ee75c30ce6b7d72470')
+          b=get('final_hub_seed1.json','badd83d53685d1d3b40b76848b9b31e02d61872030ef0e5ff7e1f141e649f984')
+          assert a==b
+          (Path(os.environ['RUNNER_TEMP'])/'public-ntl16b.json').write_text(json.dumps(a,separators=(',',':')))
+          PY
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check own terminal census and budget then one private CPU diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
