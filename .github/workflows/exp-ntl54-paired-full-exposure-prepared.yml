@@ -1,0 +1,321 @@
+name: NTL54 actual paired-training source and safe CPU readout checks
+# NO Kaggle save, training, token or GPU in this workflow.
+# Reservation must be explicitly resolved before creating an authorized launcher.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl54-paired-full-exposure-prepared.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+            done
+          done
+          echo "other_runs=0"
+      - name: Compile exact prospective private training program and test authored readout
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check numpy==1.26.4
+          cat > ntl54_private_train.py <<'PY'
+          """NTL54 prepared full-exposure fold-0 paired Qwen3-4B LoRA training.
+          Reuse verified 40C architecture, tokenizer, folds and optimizer; alpha alone differs.
+          No submission or export. Private outputs remain inside exact notebook.
+          This prepared file MUST NOT launch until the prior executor reservation is explicitly released.
+          """
+          import argparse, hashlib, json, math, os, random, time
+          from pathlib import Path
+          
+          MODEL_REVISION = "906bfd4b4dc7f14ee4320094d8b41684abff8539"
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          FOLD_SHA = "bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+          SEED = 20261031
+          MAX_LEN = 512
+          BATCH = 4
+          EPOCHS = 3
+          ALPHAS = (0., 1.)
+          WARMUP = 3
+          FOLD = 0
+          WALL_CAP_SECONDS = 120 * 60
+          
+          def serialise(tok, text):
+              # Preserve task suffix even when a long answer is truncated; keep only
+              # response text, never prompt_id, label or metadata as model input.
+              suffix = tok("\nSource:", add_special_tokens=False).input_ids
+              body = tok(text, add_special_tokens=False).input_ids
+              return body[: MAX_LEN - len(suffix)] + suffix
+          
+          def tags(tok):
+              prefix = tok("\nSource:", add_special_tokens=False).input_ids
+              out = []
+              for char in "ABCDEFGHIJKLMNOPQR":
+                  one = tok(" "+char, add_special_tokens=False).input_ids
+                  both = tok("\nSource: "+char, add_special_tokens=False).input_ids
+                  if len(one) != 1 or both != prefix + one:
+                      raise ValueError("invalid source tag boundary")
+                  out.append(one[0])
+              if len(set(out)) != 18:
+                  raise ValueError("nonunique tags")
+              return out
+          
+          def paired_batches(indices, length, seed):
+              # Same fixed ordered batches for both objectives; grouping nearby lengths
+              # within shuffled windows avoids excessive padding without changing rows.
+              order = list(indices)
+              random.Random(seed).shuffle(order)
+              result = []
+              for off in range(0, len(order), BATCH*32):
+                  chunk = sorted(order[off:off+BATCH*32], key=lambda i: length[i])
+                  result.extend(chunk[j:j+BATCH] for j in range(0, len(chunk), BATCH))
+              return result
+          
+          def paired_summary(logits0, logits1, truth, groups, family_pairs):
+              import numpy as np
+              a,b=np.asarray(logits0,dtype=float),np.asarray(logits1,dtype=float)
+              truth=np.asarray(truth,dtype=int); groups=np.asarray(groups)
+              assert a.shape==b.shape==(len(truth),18) and np.isfinite(a).all() and np.isfinite(b).all()
+              assert set(truth)==set(range(18)) and len(groups)==len(truth)
+              preds=[z.argmax(1) for z in (a,b)]
+              good=[p==truth for p in preds]
+              counts=np.bincount(truth,minlength=18)
+              weights=1/(18*counts[truth])
+              def arm(logits,p,ok):
+                  order=np.argsort(logits,axis=1)
+                  return {"ba":float(np.dot(ok,weights)),"top2_ba":float(np.dot((order[:,-2:]==truth[:,None]).any(1),weights)),
+                          "recalls":[float(ok[truth==k].mean()) for k in range(18)]}
+              delta=good[1].astype(float)-good[0].astype(float)
+              rng=np.random.default_rng(20261222); unique=np.unique(groups)
+              boot=[]
+              for _ in range(4000):
+                  sampled=rng.choice(unique,len(unique),replace=True)
+                  idx=np.concatenate([np.flatnonzero(groups==g) for g in sampled])
+                  cc=np.bincount(truth[idx],minlength=18)
+                  if min(cc)==0:continue
+                  boot.append(float(np.dot(delta[idx],1/(18*cc[truth[idx]]))))
+              assert len(boot)>=3900, "insufficient grouped resamples"
+              rows=[]
+              for i,j in family_pairs:
+                  mask=np.isin(truth,[i,j])
+                  t=truth[mask]; other=np.where(t==i,j,i)
+                  row={"n":int(mask.sum()),"errors":[],"margin":[],"conditional_accuracy":[]}
+                  for z,p in zip((a,b),preds):
+                      pp=p[mask]; zz=z[mask]; margin=zz[np.arange(len(t)),t]-zz[np.arange(len(t)),other]
+                      row["errors"].append(int(np.sum(pp==other)))
+                      row["margin"].append(float(margin.mean()))
+                      row["conditional_accuracy"].append(float((margin>0).mean()+0.5*(margin==0).mean()))
+                  rows.append(row)
+              out={"control":arm(a,preds[0],good[0]),"candidate":arm(b,preds[1],good[1]),
+                   "rescues":int((~good[0]&good[1]).sum()),"regressions":int((good[0]&~good[1]).sum()),
+                   "ba_delta":float(np.dot(delta,weights)),"group_bootstrap_95":[float(x) for x in np.quantile(boot,[.025,.975])],
+                   "n_bootstrap":len(boot),"n":len(truth),"groups":len(unique),"pairs":rows}
+              return out
+          
+          def test_summary():
+              import numpy as np
+              t=np.tile(np.arange(18),3); g=np.repeat(np.arange(3),18)
+              a=np.eye(18)[t]*5; b=a.copy()
+              a[0]=0; a[0,1]=5
+              b[18]=0; b[18,1]=5
+              result=paired_summary(a,b,t,g,[(0,1)])
+              assert result["rescues"]==1 and result["regressions"]==1 and abs(result["ba_delta"])<1e-12
+              assert result["pairs"][0]["errors"]==[1,1]
+              assert result["n"]==54 and result["n_bootstrap"]==4000
+              # Verify strict paired identity, all labels and equal logit shapes.
+              for bad in [a[:1],np.full_like(a,np.nan)]:
+                  try:paired_summary(bad,b,t,g,[(0,1)])
+                  except AssertionError:pass
+                  else:raise AssertionError("invalid result accepted")
+              print("NTL54_SYNTHETIC_READOUT=PASS",flush=True)
+          
+          def main():
+              p=argparse.ArgumentParser(description=__doc__)
+              p.add_argument("--train", type=Path, required=True)
+              p.add_argument("--model-snapshot", type=Path, required=True)
+              p.add_argument("--daily-free-min", type=float, required=True)
+              args=p.parse_args()
+              if os.environ.get("KAGGLE_IS_COMPETITION_RERUN"):
+                  raise SystemExit("private-only")
+              if not args.model_snapshot.is_dir(): raise SystemExit("mounted model missing")
+              expected={
+                  "model-00001-of-00003.safetensors":"4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241",
+                  "model-00002-of-00003.safetensors":"f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826",
+                  "model-00003-of-00003.safetensors":"c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965",
+              }
+              for name, digest in expected.items():
+                  with (args.model_snapshot/name).open("rb") as f:
+                      assert hashlib.file_digest(f,"sha256").hexdigest()==digest, "author weight hash mismatch"
+              print("exact_author_weight_hashes_verified=true",flush=True)
+              if not math.isfinite(args.daily_free_min) or args.daily_free_min <= 0:
+                  raise SystemExit("confirmed free quota required")
+              if hashlib.sha256(args.train.read_bytes()).hexdigest() != TRAIN_SHA:
+                  raise SystemExit("official train hash mismatch")
+              import numpy as np
+              import pandas as pd
+              import torch
+              from sklearn.model_selection import GroupKFold
+              from transformers import AutoTokenizer, AutoModelForCausalLM
+              from torch.nn import functional as F
+              assert torch.cuda.is_available() and torch.cuda.device_count()==1
+              assert torch.cuda.get_device_properties(0).total_memory >= 14*1024**3
+              data=pd.read_csv(args.train).sort_values("id").reset_index(drop=True)
+              assert len(data)==2699 and data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[["text","prompt_id","model","id"]].isna().any().any()
+              folds=list(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id))
+              data["fold_id"]=-1
+              for fold,(tr,va) in enumerate(folds):
+                  assert set(data.prompt_id.iloc[tr]).isdisjoint(data.prompt_id.iloc[va])
+                  data.loc[va,"fold_id"]=fold
+              fingerprint=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert fingerprint==FOLD_SHA, "fold fingerprint mismatch"
+              tok=AutoTokenizer.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False)
+              tag_ids=tags(tok)
+              labels={s:i for i,s in enumerate(sorted(data.model.astype(str).unique()))}
+              y=[labels[s] for s in data.model.astype(str)]
+              xs=[serialise(tok,s) for s in data.text.astype(str)]
+              lengths=[len(x) for x in xs]
+              tr,va=folds[FOLD]
+              plans=[paired_batches(tr,lengths,SEED+FOLD+epoch*100) for epoch in range(EPOCHS)]
+              for plan in plans:
+                  assert sorted(i for b in plan for i in b)==sorted(tr.tolist())
+              plan=[b for p0 in plans for b in p0]
+              exposures=sum(map(len,plan))
+              assert exposures==len(tr)*EPOCHS and set(y[i] for i in va)==set(range(18))
+              # Budget for both full arms, loading and final held-out inference. User's daily
+              # free budget is rechecked by the trusted launch guard; native wall is bounded.
+              assert args.daily_free_min>=240
+              deadline=time.monotonic()+WALL_CAP_SECONDS-180
+              print(json.dumps({"fold":FOLD,"train_rows":len(tr),"heldout_rows":len(va),"epochs":EPOCHS,"exposures_per_arm":exposures,"optimizer_steps_per_arm":len(plan),"source_sha256_verified":True,"fold_sha256_verified":True}),flush=True)
+              def load_model():
+                  torch.manual_seed(SEED)
+                  torch.cuda.manual_seed_all(SEED)
+                  m=AutoModelForCausalLM.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False,device_map={"":0},torch_dtype=torch.float16)
+                  assert m.config.vocab_size==151936 and m.config.hidden_size==2560 and m.config.num_hidden_layers==36
+                  m.config.use_cache=False
+                  for p in m.parameters(): p.requires_grad_(False)
+                  class Adapter(torch.nn.Module):
+                      def __init__(self, base):
+                          super().__init__()
+                          self.base=base
+                          self.A=torch.nn.Parameter(torch.empty((16,base.in_features),device=base.weight.device,dtype=torch.float32))
+                          self.B=torch.nn.Parameter(torch.zeros((base.out_features,16),device=base.weight.device,dtype=torch.float32))
+                          torch.nn.init.kaiming_uniform_(self.A,a=math.sqrt(5))
+                      def forward(self,x):
+                          return self.base(x)+2.0*F.linear(F.linear(x,self.A),self.B).to(x.dtype)
+                  installed=0
+                  for layer in m.model.layers:
+                      for block,names in [(layer.self_attn,("q_proj","k_proj","v_proj","o_proj")),(layer.mlp,("gate_proj","up_proj","down_proj"))]:
+                          for name in names:
+                              original=getattr(block,name)
+                              assert isinstance(original,torch.nn.Linear)
+                              setattr(block,name,Adapter(original)); installed+=1
+                  trainable=sum(p.numel() for p in m.parameters() if p.requires_grad)
+                  assert installed==252 and trainable==33030144
+                  assert all(p.dtype==torch.float32 for p in m.parameters() if p.requires_grad)
+                  assert all(not p.requires_grad for n,p in m.named_parameters() if not (n.endswith(".A") or n.endswith(".B")))
+                  m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant":False})
+                  m.enable_input_require_grads()
+                  assert torch.cuda.memory_allocated()<12*1024**3, "base and adapters memory guard"
+                  print(json.dumps({"fp16_base_verified":True,"adapter_modules":installed,"trainable_parameters":trainable,"allocated_bytes_before_training":torch.cuda.memory_allocated()}),flush=True)
+                  return m.train()
+              results=[]; paired=[]
+              for alpha in ALPHAS:
+                  start=time.monotonic()
+                  assert start<deadline
+                  m=load_model()
+                  optim=torch.optim.AdamW((p for p in m.parameters() if p.requires_grad),lr=2e-4)
+                  tids=torch.tensor(tag_ids,device="cuda")
+                  scaler=torch.amp.GradScaler("cuda",init_scale=128.,growth_interval=100000)
+                  warmup_backoffs=0; successful_steps=0; seen_rows=0
+                  torch.cuda.reset_peak_memory_stats()
+                  def inputs(b):
+                      n=max(lengths[i] for i in b)
+                      pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+                      inp=torch.tensor([[pad]*(n-lengths[i])+xs[i] for i in b],device="cuda")
+                      am=torch.tensor([[0]*(n-lengths[i])+[1]*lengths[i] for i in b],device="cuda")
+                      return inp,am,(am.cumsum(-1)-1).clamp_min(0)
+                  for k,b in enumerate(plan):
+                      if time.monotonic()>deadline:raise SystemExit("full exposure deadline; no partial result")
+                      inp,am,pos=inputs(b)
+                      target=torch.tensor([y[i] for i in b],device="cuda")
+                      while True:
+                          optim.zero_grad(set_to_none=True)
+                          with torch.autocast("cuda",dtype=torch.float16):
+                              z=m(input_ids=inp,attention_mask=am,position_ids=pos,logits_to_keep=1,use_cache=False).logits[:,-1,:].float()
+                              loss=F.cross_entropy(z,tids[target])+alpha*F.cross_entropy(z[:,tids],target)
+                          assert torch.isfinite(loss),"nonfinite forward"
+                          scaler.scale(loss).backward();scaler.unscale_(optim)
+                          grad=torch.nn.utils.clip_grad_norm_([p for p in m.parameters() if p.requires_grad],1.)
+                          if torch.isfinite(grad):
+                              scaler.step(optim);scaler.update();successful_steps+=1;seen_rows+=len(b);break
+                          if k>=WARMUP or warmup_backoffs>=3 or scaler.get_scale()<=1:raise SystemExit("nonfinite gradient")
+                          scaler.update(new_scale=max(1.,scaler.get_scale()/2));warmup_backoffs+=1
+                          if time.monotonic()>deadline:raise SystemExit("warmup deadline")
+                      del z,loss,inp,am,pos,target
+                      assert torch.cuda.max_memory_allocated()<14*1024**3
+                      if (k+1)%len(plans[0])==0:
+                          el=time.monotonic()-start
+                          projected=el*len(plan)/(k+1)
+                          remaining=deadline-time.monotonic()
+                          # Conservative projection: unfinished training and (for first arm) second full arm + validation/load allowance.
+                          need=max(0,projected-el)+(projected*1.25 if alpha==0 else 0)+600
+                          print(json.dumps({"alpha":alpha,"successful_steps":successful_steps,"rows":seen_rows,"elapsed_sec":el,"remaining_projection_sec":need}),flush=True)
+                          if need>remaining:raise SystemExit("paired full-exposure projection exceeds hard wall; no partial result")
+                  assert successful_steps==len(plan) and seen_rows==exposures
+                  optim.zero_grad(set_to_none=True)
+                  m.eval()
+                  held=[]; nll=[]; tag_mass=[]
+                  with torch.inference_mode():
+                      for off in range(0,len(va),BATCH):
+                          if time.monotonic()>deadline:raise SystemExit("heldout deadline")
+                          b=va[off:off+BATCH].tolist();inp,am,pos=inputs(b)
+                          z=m(input_ids=inp,attention_mask=am,position_ids=pos,logits_to_keep=1,use_cache=False).logits[:,-1,:].float()
+                          tag=z[:,tids]; target=torch.tensor([y[i] for i in b],device="cuda")
+                          held.extend(tag.cpu().numpy());nll.extend(F.cross_entropy(tag,target,reduction="none").cpu().tolist())
+                          tag_mass.extend((torch.logsumexp(tag,1)-torch.logsumexp(z,1)).exp().cpu().tolist())
+                  assert len(held)==len(va)
+                  paired.append(np.asarray(held,dtype=np.float32))
+                  results.append({"alpha":alpha,"successful_steps":successful_steps,"exposures":seen_rows,"elapsed_sec":time.monotonic()-start,"peak_bytes":torch.cuda.max_memory_allocated(),"conditional_nll":float(np.mean(nll)),"mean_tag_mass":float(np.mean(tag_mass)),"warmup_backoffs":warmup_backoffs})
+                  del m,optim,scaler,tids,inp,am,pos,z,tag,target
+                  torch.cuda.empty_cache()
+              truth=np.array([y[i] for i in va]); groups=data.prompt_id.iloc[va].astype(str).to_numpy()
+              pair_names=[("gemini-3.7-flash","gemini-3.8-flash"),("claude-fable-5","glm-5.3"),("gpt-5.6-luna","gpt-5.6-terra"),("claude-fable-5","glm-5.3-flash")]
+              pairs=[(labels[a],labels[b]) for a,b in pair_names]
+              summary=paired_summary(*paired,truth,groups,pairs);summary["arms"]=results
+              summary["pair_names"]=pair_names
+              # Private only: exact same-row logits and labels remain in the private offline notebook.
+              # Never print or export the underlying competition IDs, rows or logits.
+              np.savez_compressed("/kaggle/working/ntl54_private_paired.npz",ids=data.id.iloc[va].astype(str).to_numpy(dtype=str),truth=truth,groups=groups.astype(str),control=paired[0],candidate=paired[1])
+              print("NTL54_AGGREGATE "+json.dumps(summary,allow_nan=False),flush=True)
+          
+          if __name__=="__main__":
+              import sys
+              if "--self-test" in sys.argv: test_summary();raise SystemExit(0)
+              os.environ["CUDA_VISIBLE_DEVICES"]="0"
+              roots=[Path("/kaggle/input/models/qwen-lm/qwen-3/transformers/4b-base/1"),Path("/kaggle/input/qwen-3/transformers/4b-base/1")]
+              snapshots=[p for p in roots if (p/"model-00001-of-00003.safetensors").is_file()]
+              assert len(snapshots)==1, "exact Kaggle variant mount missing"
+              train=[p for p in [Path("/kaggle/input/competitions/name-that-llm/train.csv"),Path("/kaggle/input/name-that-llm/train.csv")] if p.is_file()]
+              assert len(train)==1
+              sys.argv=["ntl40","--train",str(train[0]),"--model-snapshot",str(snapshots[0]),"--daily-free-min","240"]
+              main()
+          PY
+          python -m py_compile ntl54_private_train.py
+          python -u ntl54_private_train.py --self-test
+          sha256sum ntl54_private_train.py
+          echo 'NO_NATIVE_WRITE_NO_GPU_NO_MODEL_TRAINING'
