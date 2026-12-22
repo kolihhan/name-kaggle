@@ -1,0 +1,346 @@
+name: NTL prompt-centered style + hard-negative CPU CV probe
+# EDA-driven single-variable DEV ablation on permanent GroupKFold(5, prompt_id).
+# Compares: (1) char TF-IDF control, (2) raw 16-dim style control,
+#           (3) prompt-centered style + 1.5x hard-negative class weight on top confused pairs.
+# NOTE: Official TRAIN folds are adaptively spent DEV evidence, NOT fresh holdout.
+# No raw text exports, no GPU, no submission. Private offline CPU only.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl-style-contrastive-cpu.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  style_cv:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do if [ "$repo" != "$GITHUB_REPOSITORY" ] || [ "$id" != "$GITHUB_RUN_ID" ]; then exit 23; fi; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Compile probe and synthetic tests before credentials
+        run: |
+          set -eu
+          cat > ntl_style_cv.py <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import balanced_accuracy_score
+          from sklearn.preprocessing import StandardScaler
+
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          FOLD_DIGEST = "bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+
+          HARD_PAIRS = (
+              ("gemini37flash", "gemini38flash"),
+              ("claudefable5", "glm53"),
+              ("gpt56luna", "gpt56terra"),
+              ("claudefable5", "glm53flash"),
+          )
+
+
+          def norm_label(s):
+              return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+          def style_features(texts):
+              rows = []
+              for t in texts:
+                  t = str(t)
+                  c = max(1, len(t))
+                  words = re.findall(r"\S+", t)
+                  nw = max(1, len(words))
+                  sents = max(1, len(re.findall(r"[.!?]+(?:[\"”’\)]*)(?=\s|$)", t)))
+                  up = sum(1 for ch in t if ch.isupper())
+                  dig = sum(1 for ch in t if ch.isdigit())
+                  nl = t.count("\n")
+                  dash = len(re.findall(r"[—–]", t))
+                  hyph = t.count("-")
+                  comma = t.count(",")
+                  semi = t.count(";")
+                  colon = t.count(":")
+                  qmark = t.count("?")
+                  excl = t.count("!")
+                  quote = len(re.findall(r"[\"“”]", t))
+                  apos = len(re.findall(r"['’]", t))
+                  avg_wlen = sum(len(w) for w in words) / nw
+                  rows.append([
+                      np.log1p(c), nw / sents, avg_wlen, 100.0 * up / c,
+                      100.0 * dig / c, 1000.0 * nl / c, 1000.0 * dash / c,
+                      1000.0 * hyph / c, 1000.0 * comma / c, 1000.0 * semi / c,
+                      1000.0 * colon / c, 1000.0 * qmark / c, 1000.0 * excl / c,
+                      1000.0 * quote / c, 1000.0 * apos / c,
+                      len(set(w.lower() for w in words)) / nw,
+                  ])
+              return np.asarray(rows, dtype=np.float64)
+
+
+          def pair_errors(y_true, y_pred, norm_map):
+              out = {}
+              for a, b in HARD_PAIRS:
+                  ia, ib = norm_map.get(a), norm_map.get(b)
+                  if ia is None or ib is None:
+                      out[f"{a}_vs_{b}"] = -1
+                      continue
+                  ab = int(np.sum((y_true == ia) & (y_pred == ib)))
+                  ba = int(np.sum((y_true == ib) & (y_pred == ia)))
+                  out[f"{a}_vs_{b}"] = ab + ba
+              return out
+
+
+          def eval_prompt_centered_cv(df):
+              classes = sorted(df["model"].unique())
+              c2i = {c: i for i, c in enumerate(classes)}
+              norm_map = {norm_label(c): c2i[c] for c in classes}
+              y = df["model"].map(c2i).to_numpy()
+              folds = df["fold_id"].to_numpy()
+              prompts = df["prompt_id"].to_numpy()
+              texts = df["text"].astype(str).tolist()
+              X_style = style_features(texts)
+
+              hard_idx = set()
+              for a, b in HARD_PAIRS:
+                  if a in norm_map:
+                      hard_idx.add(norm_map[a])
+                  if b in norm_map:
+                      hard_idx.add(norm_map[b])
+
+              pred_ctrl = np.full(len(df), -1, dtype=int)
+              pred_cand = np.full(len(df), -1, dtype=int)
+              pred_char_ctrl = np.full(len(df), -1, dtype=int)
+
+              for f in range(5):
+                  tr = folds != f
+                  va = folds == f
+                  tr_idx = np.where(tr)[0]
+                  va_idx = np.where(va)[0]
+
+                  vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), max_features=12000, sublinear_tf=True)
+                  Xt_tr = vec.fit_transform([texts[i] for i in tr_idx])
+                  Xt_va = vec.transform([texts[i] for i in va_idx])
+                  clf_t = LogisticRegression(C=2.0, max_iter=500, random_state=42)
+                  clf_t.fit(Xt_tr, y[tr_idx])
+                  pred_char_ctrl[va_idx] = clf_t.predict(Xt_va)
+
+                  sc_raw = StandardScaler()
+                  Xs_tr = sc_raw.fit_transform(X_style[tr_idx])
+                  Xs_va = sc_raw.transform(X_style[va_idx])
+                  clf_c = LogisticRegression(C=1.0, max_iter=500, random_state=42)
+                  clf_c.fit(Xs_tr, y[tr_idx])
+                  pred_ctrl[va_idx] = clf_c.predict(Xs_va)
+
+                  Xc_tr = Xs_tr.copy()
+                  for p in np.unique(prompts[tr_idx]):
+                      m = prompts[tr_idx] == p
+                      if m.sum() >= 2:
+                          Xc_tr[m] = Xc_tr[m] - Xc_tr[m].mean(axis=0, keepdims=True)
+                  Xc_va = Xs_va.copy()
+                  for p in np.unique(prompts[va_idx]):
+                      m = prompts[va_idx] == p
+                      if m.sum() >= 2:
+                          Xc_va[m] = Xc_va[m] - Xc_va[m].mean(axis=0, keepdims=True)
+                  sw = np.array([1.5 if yi in hard_idx else 1.0 for yi in y[tr_idx]], dtype=np.float64)
+                  clf_p = LogisticRegression(C=1.0, max_iter=500, random_state=42)
+                  clf_p.fit(Xc_tr, y[tr_idx], sample_weight=sw)
+                  pred_cand[va_idx] = clf_p.predict(Xc_va)
+
+              assert np.all(pred_ctrl >= 0) and np.all(pred_cand >= 0) and np.all(pred_char_ctrl >= 0)
+              ba_char = float(balanced_accuracy_score(y, pred_char_ctrl))
+              ba_ctrl = float(balanced_accuracy_score(y, pred_ctrl))
+              ba_cand = float(balanced_accuracy_score(y, pred_cand))
+              rescued = int(np.sum((pred_ctrl != y) & (pred_cand == y)))
+              regressed = int(np.sum((pred_ctrl == y) & (pred_cand != y)))
+              other_mask = np.array([yi not in hard_idx for yi in y])
+              other_delta = int(np.sum(pred_cand[other_mask] == y[other_mask]) - np.sum(pred_ctrl[other_mask] == y[other_mask]))
+              err_ctrl = pair_errors(y, pred_ctrl, norm_map)
+              err_cand = pair_errors(y, pred_cand, norm_map)
+              return {
+                  "n": int(len(df)),
+                  "classes": len(classes),
+                  "prompts": int(df["prompt_id"].nunique()),
+                  "ba_char_tfidf_ctrl": round(ba_char, 6),
+                  "ba_style_raw_ctrl": round(ba_ctrl, 6),
+                  "ba_style_centered_hn_cand": round(ba_cand, 6),
+                  "ba_delta_vs_style_ctrl": round(ba_cand - ba_ctrl, 6),
+                  "rescued": rescued,
+                  "regressed": regressed,
+                  "net_corrections": rescued - regressed,
+                  "other_classes_net_delta": other_delta,
+                  "pair_errors_ctrl": err_ctrl,
+                  "pair_errors_cand": err_cand,
+                  "pair_error_reduction": {k: err_ctrl[k] - err_cand[k] for k in err_ctrl},
+                  "advance_dev": bool((ba_cand - ba_ctrl) > 0.01 and (rescued - regressed) >= 18),
+              }
+
+
+          def main():
+              from sklearn.model_selection import GroupKFold
+              import pandas as pd
+
+              t0 = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              (path,) = [p / "name-that-llm/train.csv" for p in roots if (p / "name-that-llm/train.csv").is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == TRAIN_SHA256
+              data = pd.read_csv(path).sort_values("id").reset_index(drop=True)
+              assert len(data) == data["id"].nunique() == 2699 and data["prompt_id"].nunique() == 150 and data["model"].nunique() == 18
+              assert not data[["text", "prompt_id", "id", "model"]].isna().any().any()
+              data["fold_id"] = -1
+              for i, (_tr, va) in enumerate(GroupKFold(5).split(data, y=data["model"], groups=data["prompt_id"])):
+                  data.loc[va, "fold_id"] = i
+              digest = hashlib.sha256(
+                  "\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()
+              ).hexdigest()
+              assert digest == FOLD_DIGEST
+              result = eval_prompt_centered_cv(data)
+              result["seconds"] = round(time.monotonic() - t0, 3)
+              print("NTL_STYLE_CV " + json.dumps(result, allow_nan=False), flush=True)
+          PY
+          cat > test_ntl_style_cv.py <<'PY'
+          import unittest
+          import pandas as pd
+          import ntl_style_cv as m
+
+          class Tests(unittest.TestCase):
+              def test_synthetic_cv(self):
+                  labels = [
+                      "claude-fable-5", "glm-5.3", "glm-5.3-flash",
+                      "gemini-3.7-flash", "gemini-3.8-flash", "gpt-5.6-luna", "gpt-5.6-terra",
+                  ] + [f"model-{i}" for i in range(11)]
+                  rows = []
+                  for p in range(25):
+                      for j, lab in enumerate(labels):
+                          txt = f"Topic {p}. " + ("Hello, world; yes! " if j % 2 == 0 else "HELLO—WORLD: maybe? ") * (2 + (j % 3))
+                          rows.append({"id": f"id_{p}_{j}", "prompt_id": p, "model": lab, "text": txt, "fold_id": p % 5})
+                  res = m.eval_prompt_centered_cv(pd.DataFrame(rows))
+                  self.assertEqual(res["classes"], 18)
+                  self.assertEqual(res["prompts"], 25)
+                  self.assertIn("pair_error_reduction", res)
+          PY
+          python -m py_compile ntl_style_cv.py test_ntl_style_cv.py
+      - name: Unit-test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2 pandas==2.2.3
+          python -m unittest -v test_ntl_style_cv
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check quota and launch one private offline CPU notebook
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python - <<'PY'
+          import csv, io, json, math, re, subprocess, time
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+              KernelExecutionType,
+          )
+
+          target = "kolihhan/ntl-style-centered-hn-cpu-20261222"
+          def cli(*args):
+              r = subprocess.run(["kaggle", *args], capture_output=True, text=True, timeout=24)
+              assert r.returncode == 0, f"kaggle CLI failed: {args[0]}"
+              return r.stdout.strip()
+
+          q = api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved.total_seconds() == 0
+          ledger = list(csv.DictReader(io.StringIO(cli("competitions", "submissions", "name-that-llm", "-v", "-q"))))
+          known = [r for r in ledger if r.get("ref") == "60037620"]
+          assert len(known) == 1 and str(known[0].get("status", "")).endswith("COMPLETE")
+
+          z = subprocess.run(["gh", "api", "repos/kolihhan/gga-kaggle/actions/runs?per_page=30"], capture_output=True, text=True, timeout=20)
+          assert z.returncode == 0
+          assert not any(x["status"] != "completed" for x in json.loads(z.stdout)["workflow_runs"])
+
+          code = Path("ntl_style_cv.py").read_text() + "\nmain()\n"
+          compile(code, "private_ntl_style_cv", "exec")
+          req = ApiSaveKernelRequest()
+          req.slug = target
+          req.new_title = "NTL Style Centered HN CPU 20261222"
+          req.text = json.dumps({
+              "cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": code}],
+              "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}},
+              "nbformat": 4,
+              "nbformat_minor": 4,
+          })
+          req.language = "python"
+          req.kernel_type = "notebook"
+          req.enable_gpu = False
+          req.enable_tpu = False
+          req.enable_internet = False
+          req.is_private = True
+          req.session_timeout_seconds = 300
+          req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources = ["name-that-llm"]
+
+          wire = json.loads(req.to_json())
+          assert wire.get("isPrivate") is True and not wire.get("enableGpu") and not wire.get("enableInternet")
+          with api.build_kaggle_client() as c:
+              resp = c.kernels.kernels_api_client.save_kernel(req)
+          assert not resp.error and not resp.invalid_competition_sources
+          d = json.loads(resp.to_json())
+          assert d.get("versionNumber") == 1
+          print("accepted_target=" + target + " version=1", flush=True)
+
+          def read_exact(output=False):
+              r = ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name, r.kernel_slug, r.version_label = *target.split("/"), "v1"
+              with api.build_kaggle_client() as c:
+                  svc = c.kernels.kernels_api_client
+                  if not output:
+                      return svc.get_kernel_session_status(r).status.name
+                  raw = svc.list_kernel_session_output(r).log or ""
+              try:
+                  events = json.loads(raw)
+              except ValueError:
+                  events = None
+              if isinstance(events, list):
+                  raw = "".join(str(x.get("data", "")) for x in events if isinstance(x, dict) and x.get("stream_name") == "stdout")
+              return raw.splitlines()
+
+          deadline = time.monotonic() + 660
+          last = None
+          while time.monotonic() < deadline:
+              state = read_exact()
+              if state != last:
+                  print("native_v1=" + state, flush=True)
+                  last = state
+              if state == "COMPLETE":
+                  for line in read_exact(True):
+                      if line.startswith("NTL_STYLE_CV "):
+                          print(line, flush=True)
+                          raise SystemExit(0)
+                  raise SystemExit("no aggregate; no resave")
+              assert state in {"QUEUED", "RUNNING", "PENDING", "INITIALIZING"}, "stop without resave"
+              time.sleep(30)
+          raise SystemExit("unknown completion; reconcile exact V1 only")
+          PY
