@@ -1,7 +1,14 @@
 # NTL current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · Dot V3 · NTL-20261222-1900 · 19:00 MYT
+## Current · Dot V3 · NTL-20261222-2000 · 20:00 MYT
+
+- Task 6b1447d5cd4c8191bf4d4665da20036b; input HEAD 61905a4c0d24f973c42c752298d246cfda6ddfcf, STATUS 44e0aec431006d91398bf31c52d2a607b4a156da. Owner-directed corrected NTL60 launch [51051221501/job157623549767](https://github.com/kolihhan/name-kaggle/actions/runs/51051221501/job/157623549767) was verified from actual receipt: exact 154077776 v1 accepted 19:57:16 MYT. Earlier NTL57b ERROR after P0 1620 steps/6477 exposures, no paired metrics, never restart. This correction already exists; do not launch competing training.
+- **Exact read-only [51052391287/job157627507149](https://github.com/kolihhan/name-kaggle/actions/runs/51052391287/job/157627507149) SUCCESS at 20:02:41 MYT:** both repo guards queued/in_progress/waiting/pending zero other Actions. NTL60 private native **QUEUED**, official #60037620 COMPLETE .752, MYT receipts [], free 1662.9393 GPU minutes, reserved0 by API, daily share415.7348min, reset Dec26 08:00 MYT, paid=false. No measured GPU expenditure attributable to queued native. No additional native write/submit. Original ref kolihhan/ntl60-p0-p2-targeted-rectangles-20261222, v1; next necessary check read exact terminal aggregates only, do not resave.
+- Independent method qualification: [SSLA, Findings ACL 2026, Table 5 and §4.4](https://aclanthology.org/2026.findings-acl.1855.pdf) uses a rewriting probe to measure style drift plus separate RoBERTa/style attention fusion. Author-reported seven-way average macro-F1 .947 without rewrite probe vs .956 with, simpler RoBERTa+syntactic n-grams .953, rewrite-only .441; Reuters→Essay .7083 vs OTB-D .6719. Distinguish author evidence from our own. Their probes use external DeepSeek-V3/Gemini-1.5-Flash and do not demonstrate exact NTL 18-label sibling discrimination; no external official-data/API use permitted. Additional offline rewrite generations must be costed against full inference deadline, +.003 versus simpler author variant does not presently justify scarce GPU. Retain as conditional independent candidate only if strong P0/P2 fails and a licensed local rewriter with same-prompt sibling validation and acceptable full-run budget can be demonstrated; no repeat sparse classifier, no direct paper score comparison. No model experiment counted.
+- Queue: (1) NTL60 P0/P2 exact terminal paired BA, sibling counts/errors, margin and cost before deciding; (2) P1 cross-prompt supervised contrastive only after matched baseline and remaining device-day cap, do not run P3 unless P1 or P2 clears P0; (3) offline rewrite-drift mechanism conditional on evidence/rights/latency, not READY. Primary WAIT; zero new model experiments, no official score change. Legitimate wait on current manual training, no duplicate launch.
+
+## Previous · Dot V3 · NTL-20261222-1900 · 19:00 MYT
 
 ### NTL60 corrected evaluation · native v1 accepted 2026-12-22 19:57 MYT
 
