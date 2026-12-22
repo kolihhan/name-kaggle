@@ -1,0 +1,352 @@
+name: NTL52 private observable-group centering
+# Mechanism only: fixed manual style classifier, compare inference centering using only visible text vs oracle prompt grouping.
+# Official TRAIN spent DEV, no hidden rows, no GPU or submission. Not a competitive classifier or score claim.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl52-observable-topic-centering.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+            done
+            echo "$state other runs=0"
+          done
+      - name: Compile private diagnostic and launcher before credentials
+        run: |
+          set -eu
+          cat > ntl52_probe.py <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          from pathlib import Path
+          
+          import numpy as np
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import balanced_accuracy_score
+          from sklearn.preprocessing import StandardScaler
+          
+          TRAIN_SHA256 = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          FOLD_DIGEST = "bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+          
+          HARD_PAIRS = (
+              ("gemini37flash", "gemini38flash"),
+              ("claudefable5", "glm53"),
+              ("gpt56luna", "gpt56terra"),
+              ("claudefable5", "glm53flash"),
+          )
+          
+          
+          def norm_label(s):
+              return re.sub(r"[^a-z0-9]", "", str(s).lower())
+          
+          
+          def style_features(texts):
+              rows = []
+              for t in texts:
+                  t = str(t)
+                  c = max(1, len(t))
+                  words = re.findall(r"\S+", t)
+                  nw = max(1, len(words))
+                  sents = max(1, len(re.findall(r"[.!?]+(?:[\"”’\)]*)(?=\s|$)", t)))
+                  up = sum(1 for ch in t if ch.isupper())
+                  dig = sum(1 for ch in t if ch.isdigit())
+                  nl = t.count("\n")
+                  dash = len(re.findall(r"[—–]", t))
+                  hyph = t.count("-")
+                  comma = t.count(",")
+                  semi = t.count(";")
+                  colon = t.count(":")
+                  qmark = t.count("?")
+                  excl = t.count("!")
+                  quote = len(re.findall(r"[\"“”]", t))
+                  apos = len(re.findall(r"['’]", t))
+                  avg_wlen = sum(len(w) for w in words) / nw
+                  rows.append([
+                      np.log1p(c), nw / sents, avg_wlen, 100.0 * up / c,
+                      100.0 * dig / c, 1000.0 * nl / c, 1000.0 * dash / c,
+                      1000.0 * hyph / c, 1000.0 * comma / c, 1000.0 * semi / c,
+                      1000.0 * colon / c, 1000.0 * qmark / c, 1000.0 * excl / c,
+                      1000.0 * quote / c, 1000.0 * apos / c,
+                      len(set(w.lower() for w in words)) / nw,
+                  ])
+              return np.asarray(rows, dtype=np.float64)
+          
+          
+          def pair_errors(y_true, y_pred, norm_map):
+              out = {}
+              for a, b in HARD_PAIRS:
+                  ia, ib = norm_map.get(a), norm_map.get(b)
+                  if ia is None or ib is None:
+                      out[f"{a}_vs_{b}"] = -1
+                      continue
+                  ab = int(np.sum((y_true == ia) & (y_pred == ib)))
+                  ba = int(np.sum((y_true == ib) & (y_pred == ia)))
+                  out[f"{a}_vs_{b}"] = ab + ba
+              return out
+          
+          
+          
+          def centered(X,groups):
+              z=X.copy()
+              for p in np.unique(groups):
+                  m=groups==p
+                  if m.sum()>=2: z[m]-=z[m].mean(axis=0)
+              return z
+          
+          def center_observable(X,sim,k=17):
+              # Independent stable lexical retrieval; self excluded, no labels or prompt ids used.
+              n=len(X); k=min(k,n-1)
+              assert k>0 and sim.shape==(n,n)
+              sims=sim.copy(); np.fill_diagonal(sims,-np.inf)
+              ix=np.argsort(-sims,axis=1,kind="stable")[:,:k]
+              return X-(X+X[ix].sum(axis=1))/(k+1),ix
+          
+          def eval_prompt_centered_cv(df):
+              classes=sorted(df.model.unique()); c2i={c:i for i,c in enumerate(classes)}
+              y=df.model.map(c2i).to_numpy(); prompts=df.prompt_id.to_numpy(); folds=df.fold_id.to_numpy()
+              norm_map={norm_label(c):c2i[c] for c in classes}
+              hard_idx={norm_map[a] for pair in HARD_PAIRS for a in pair if a in norm_map}
+              X=style_features(df.text.tolist()); answers={key:np.full(len(df),-1,int) for key in ("raw","oracle","inferred","thin","shuffle")}
+              precisions=[]; thinprec=[]
+              for f in range(5):
+                  tr=np.flatnonzero(folds!=f); va=np.flatnonzero(folds==f)
+                  sc=StandardScaler(); a=sc.fit_transform(X[tr]); b=sc.transform(X[va])
+                  # Exact manual candidate, fixed training representation/objective. Only inference changes.
+                  clf=LogisticRegression(C=1.0,max_iter=500,random_state=42)
+                  clf.fit(centered(a,prompts[tr]),y[tr],sample_weight=np.array([1.5 if v in hard_idx else 1.0 for v in y[tr]]))
+                  vec=TfidfVectorizer(analyzer="char_wb",ngram_range=(3,5),max_features=12000,sublinear_tf=True)
+                  vec.fit(df.text.iloc[tr]); z=vec.transform(df.text.iloc[va]); sim=(z@z.T).toarray()
+                  inf,ix=center_observable(b,sim,17); thin,ix8=center_observable(b,sim,8)
+                  rng=np.random.default_rng(987+f); random_sim=rng.random(sim.shape); shuffled,_=center_observable(b,random_sim,17)
+                  precisions.extend((prompts[va][ix]==prompts[va,None]).ravel().tolist())
+                  thinprec.extend((prompts[va][ix8]==prompts[va,None]).ravel().tolist())
+                  for key,v in (("raw",b),("oracle",centered(b,prompts[va])),("inferred",inf),("thin",thin),("shuffle",shuffled)):
+                      answers[key][va]=clf.predict(v)
+              assert all(np.all(v>=0) for v in answers.values())
+              out={"n":len(y),"classes":len(classes),"prompts":int(df.prompt_id.nunique()),"precision17":float(np.mean(precisions)),"precision8":float(np.mean(thinprec))}
+              for key,v in answers.items():
+                  out[key+"_ba"]=float(balanced_accuracy_score(y,v))
+                  out[key+"_pair_errors"]=sum(pair_errors(y,v,norm_map).values())
+                  out[key+"_rescues"]=int(np.sum((answers["raw"]!=y)&(v==y)))
+                  out[key+"_harms"]=int(np.sum((answers["raw"]==y)&(v!=y)))
+              return out
+          
+          def main():
+              from sklearn.model_selection import GroupKFold
+              import pandas as pd
+          
+              t0 = time.monotonic()
+              assert not os.environ.get("KAGGLE_IS_COMPETITION_RERUN")
+              roots = [Path("/kaggle/input/competitions"), Path("/kaggle/input")]
+              (path,) = [p / "name-that-llm/train.csv" for p in roots if (p / "name-that-llm/train.csv").is_file()]
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == TRAIN_SHA256
+              data = pd.read_csv(path).sort_values("id").reset_index(drop=True)
+              assert len(data) == data["id"].nunique() == 2699 and data["prompt_id"].nunique() == 150 and data["model"].nunique() == 18
+              assert not data[["text", "prompt_id", "id", "model"]].isna().any().any()
+              data["fold_id"] = -1
+              for i, (_tr, va) in enumerate(GroupKFold(5).split(data, y=data["model"], groups=data["prompt_id"])):
+                  data.loc[va, "fold_id"] = i
+              digest = hashlib.sha256(
+                  "\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()
+              ).hexdigest()
+              assert digest == FOLD_DIGEST
+              result = eval_prompt_centered_cv(data)
+              result["seconds"] = round(time.monotonic() - t0, 3)
+              print("NTL52_RESULT " + json.dumps(result, allow_nan=False), flush=True)
+          PY
+          cat > test_ntl52.py <<'PY'
+          import unittest, numpy as np, pandas as pd
+          import ntl52_probe as m
+          class Contract(unittest.TestCase):
+              def test_observable_centers(self):
+                  X=np.array([[1.,0.],[3.,0.],[20.,0.]])
+                  sim=np.array([[1.,.9,.1],[.9,1.,.2],[.1,.2,1.]])
+                  z,idx=m.center_observable(X,sim,1)
+                  self.assertEqual(idx.ravel().tolist(),[1,0,1])
+                  np.testing.assert_allclose(z.ravel(),[-1,0,1,0,8.5,0])
+              def test_cv(self):
+                  labels=["claude-fable-5","glm-5.3","glm-5.3-flash","gemini-3.7-flash","gemini-3.8-flash","gpt-5.6-luna","gpt-5.6-terra"]+[f"model-{i}" for i in range(11)]
+                  rows=[dict(id=f"{p}-{j}",prompt_id=p,model=l,text=f"Topic {p}: "+("Hello, world; yes! " if j%2 else "HELLO—WORLD: maybe? ")*(2+j%3),fold_id=p%5) for p in range(25) for j,l in enumerate(labels)]
+                  result=m.eval_prompt_centered_cv(pd.DataFrame(rows))
+                  self.assertEqual(result["n"],450)
+                  self.assertIn("inferred_pair_errors",result)
+          if __name__=="__main__": unittest.main()
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl52-observable-topic-centering-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert r.returncode==0,'own competition CLI read failed:'+str(args[0])+':'+str(r.returncode)
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              with ThreadPoolExecutor(max_workers=3) as pool: states=list(pool.map(state,sorted(refs)))
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>0 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=5,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          # No GPU. Independent EDA only. Verify no concurrent runs.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==50982354437,'GGA changed, reconcile first'
+          assert not any(x['status']!='completed' for x in rs)
+          code=Path('ntl52_probe.py').read_text()+'\nmain()\n'
+          compile(code,'private_ntl52','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL52 Observable Topic Centering 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=300;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('machineShape') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm']
+          print('one_write_begin private=true offline=true CPU=true cap=300 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          fields={"n","classes","prompts","precision17","precision8","seconds"}|{f"{k}_{m}" for k in ("raw","oracle","inferred","thin","shuffle") for m in ("ba","pair_errors","rescues","harms")}
+          deadline=time.monotonic()+660
+          last=None
+          while time.monotonic()<deadline:
+              state=read_exact()
+              if state!=last: print('native_v1='+state,flush=True);last=state
+              if state=='COMPLETE':
+                  for line in read_exact(True):
+                      if not line.startswith('NTL52_RESULT '): continue
+                      a=json.loads(line.split(' ',1)[1])
+                      assert set(a)==fields and all(type(v) in (int,float) and math.isfinite(v) for v in a.values())
+                      assert a["n"]==2699 and a["classes"]==18 and a["prompts"]==150
+                      assert all(0<=a[k]<=1 for k in ["precision17","precision8"]+[x+"_ba" for x in ("raw","oracle","inferred","thin","shuffle")])
+                      print("NTL52_RESULT "+json.dumps(a,allow_nan=False),flush=True)
+                      raise SystemExit(0)
+                  raise SystemExit('no aggregate; no resave')
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING'},'stop without resave'
+              time.sleep(30)
+          raise SystemExit('unknown completion; reconcile exact V1 only')
+          PY
+          python -m py_compile ntl52_probe.py test_ntl52.py launch.py
+      - name: Test synthetic fixtures without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --disable-pip-version-check scikit-learn==1.7.2 pandas==2.2.3
+          python -m unittest -v test_ntl52
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check own terminal census and budget then one private CPU diagnostic
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
