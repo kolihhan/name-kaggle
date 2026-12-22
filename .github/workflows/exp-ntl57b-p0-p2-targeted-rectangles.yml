@@ -1,0 +1,553 @@
+name: NTL57b P0 vs P2 strong backbone targeted rectangles native launch
+# Hypothesis: sufficient same-prompt sibling margin exposure improves distinction on strong backbone.
+# Same fold0 rows, identical 3 epochs, matched forced rectangles; restricted18 CE vs CE + directional margin loss.
+# Test P0 full first, budget check before P2. Maximum 120min wall / 240 device-min. No official submission.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl57b-p0-p2-targeted-rectangles.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Compile matched trainer and launcher before credentials
+        run: |
+          set -eu
+          cat > ntl57.py <<'PY'
+          """NTL57 standalone strong Qwen3 CE versus CE + targeted same-prompt margin, matched forced rectangles. Private TRAIN only; no submission."""
+          import argparse, hashlib, json, math, os, random, time
+          from pathlib import Path
+          
+          MODEL_REVISION = "906bfd4b4dc7f14ee4320094d8b41684abff8539"
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          FOLD_SHA = "bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d"
+          SEED = 20261031
+          MAX_LEN = 512
+          BATCH = 4
+          EPOCHS = 3
+          ALPHAS = (0., 1.)
+          WARMUP = 3
+          FOLD = 0
+          WALL_CAP_SECONDS = 120 * 60
+          
+          def serialise(tok, text):
+              # Preserve task suffix even when a long answer is truncated; keep only
+              # response text, never prompt_id, label or metadata as model input.
+              suffix = tok("\nSource:", add_special_tokens=False).input_ids
+              body = tok(text, add_special_tokens=False).input_ids
+              return body[: MAX_LEN - len(suffix)] + suffix
+          
+          def tags(tok):
+              prefix = tok("\nSource:", add_special_tokens=False).input_ids
+              out = []
+              for char in "ABCDEFGHIJKLMNOPQR":
+                  one = tok(" "+char, add_special_tokens=False).input_ids
+                  both = tok("\nSource: "+char, add_special_tokens=False).input_ids
+                  if len(one) != 1 or both != prefix + one:
+                      raise ValueError("invalid source tag boundary")
+                  out.append(one[0])
+              if len(set(out)) != 18:
+                  raise ValueError("nonunique tags")
+              return out
+          
+          
+          from collections import defaultdict
+          from statistics import median
+          PAIR_NAMES=[("gemini-3.7-flash","gemini-3.8-flash"),("claude-fable-5","glm-5.3"),("gpt-5.6-luna","gpt-5.6-terra"),("claude-fable-5","glm-5.3-flash")]
+          HARD={frozenset(p) for p in PAIR_NAMES}
+          def rectangles(rows,seed):
+              by=defaultdict(dict)
+              for i,(p,y,n) in enumerate(rows):
+                  assert y not in by[p] and 0<n<=512
+                  by[p][y]=i
+              labels=sorted({y for _,y,_ in rows})
+              prompts=list(by)
+              assert len(prompts)%2==0 and len(labels)%2==0
+              rng=random.Random(seed);rng.shuffle(prompts)
+              # Small shuffled windows preserve diversity; pair prompts of similar median length.
+              ordered=[]
+              for i in range(0,len(prompts),8):
+                  ordered.extend(sorted(prompts[i:i+8],key=lambda p:median(rows[j][2] for j in by[p].values())))
+              batches=[]
+              for group_index,(p,q) in enumerate(zip(ordered[::2],ordered[1::2])):
+                  lab=labels.copy();rng.shuffle(lab)
+                  # Within-pair label grouping limits padding; tie randomization is seeded.
+                  lab.sort(key=lambda y:sum(rows[by[t][y]][2] for t in (p,q) if y in by[t]))
+                  # Alternate the two Fable edges since they share one label.
+                  left=0 if (seed+group_index)%2==0 else 1
+                  hard=[PAIR_NAMES[0],PAIR_NAMES[2],PAIR_NAMES[1 if left==0 else 3]]
+                  reserved=[name for pair in hard for name in pair]
+                  assert len(set(reserved))==6 and set(reserved)<=set(lab)
+                  lab=reserved+[name for name in lab if name not in reserved]
+                  for a,b in zip(lab[::2],lab[1::2]):
+                      batch=[by[t][y] for t in (p,q) for y in (a,b) if y in by[t]]
+                      if batch:batches.append(batch)
+              rng.shuffle(batches)
+              assert sorted(i for batch in batches for i in batch)==list(range(len(rows)))
+              return batches
+          
+          
+          def hn_edges(rows,b):
+              return [(i,j) for i,idx in enumerate(b) for j,jdx in enumerate(b)
+                      if rows[idx][0]==rows[jdx][0] and frozenset((rows[idx][1],rows[jdx][1])) in HARD]
+          def coverage(rows,plans):
+              counts=[]
+              for plan in plans:
+                  c=[0]*4
+                  for b in plan:
+                      for i,j in hn_edges(rows,b):
+                          c[PAIR_NAMES.index(next(p for p in PAIR_NAMES if frozenset(p)==frozenset((rows[b[i]][1],rows[b[j]][1]))))]+=1
+                  counts.append([v//2 for v in c])
+              return counts
+          def hn_loss(tag,target,edges):
+              # True same-prompt pair objective only on the named sibling edges.
+              # Directional margin is averaged over edges; equal loss weight across both groups.
+              if not edges:return tag.sum()*0
+              import torch
+              i,j=zip(*edges)
+              i=torch.tensor(i,device=tag.device);j=torch.tensor(j,device=tag.device)
+              return (1+tag[i,target[j]]-tag[i,target[i]]).relu().mean()
+          def test_geometry():
+              names=list(dict.fromkeys(x for pair in PAIR_NAMES for x in pair))
+              names+=["other"+str(i) for i in range(18-len(names))]
+              rows=[(p,y,(p*17+i*23)%512+1) for p in range(120) for i,y in enumerate(names) if (p,i)!=(119,0)]
+              plans=[rectangles(rows,SEED+e*100) for e in range(3)]
+              for plan in plans:
+                  assert len(plan)==540 and sorted(i for b in plan for i in b)==list(range(len(rows)))
+              c=coverage(rows,plans)
+              assert all(r[0]>=118 and r[1]>=58 and r[2]>=118 and r[3]>=58 for r in c), c
+              print("GEOMETRY_SELF_TEST",c,flush=True)
+          def paired_summary(logits0, logits1, truth, groups, family_pairs):
+              import numpy as np
+              a,b=np.asarray(logits0,dtype=float),np.asarray(logits1,dtype=float)
+              truth=np.asarray(truth,dtype=int); groups=np.asarray(groups)
+              assert a.shape==b.shape==(len(truth),18) and np.isfinite(a).all() and np.isfinite(b).all()
+              assert set(truth)==set(range(18)) and len(groups)==len(truth)
+              preds=[z.argmax(1) for z in (a,b)]
+              good=[p==truth for p in preds]
+              counts=np.bincount(truth,minlength=18)
+              weights=1/(18*counts[truth])
+              def arm(logits,p,ok):
+                  order=np.argsort(logits,axis=1)
+                  return {"ba":float(np.dot(ok,weights)),"top2_ba":float(np.dot((order[:,-2:]==truth[:,None]).any(1),weights)),
+                          "recalls":[float(ok[truth==k].mean()) for k in range(18)]}
+              delta=good[1].astype(float)-good[0].astype(float)
+              rng=np.random.default_rng(20261222); unique=np.unique(groups)
+              boot=[]
+              for _ in range(4000):
+                  sampled=rng.choice(unique,len(unique),replace=True)
+                  idx=np.concatenate([np.flatnonzero(groups==g) for g in sampled])
+                  cc=np.bincount(truth[idx],minlength=18)
+                  if min(cc)==0:continue
+                  boot.append(float(np.dot(delta[idx],1/(18*cc[truth[idx]]))))
+              assert len(boot)>=3900, "insufficient grouped resamples"
+              rows=[]
+              for i,j in family_pairs:
+                  mask=np.isin(truth,[i,j])
+                  t=truth[mask]; other=np.where(t==i,j,i)
+                  row={"n":int(mask.sum()),"errors":[],"margin":[],"margin_quantiles":[],"conditional_accuracy":[]}
+                  for z,p in zip((a,b),preds):
+                      pp=p[mask]; zz=z[mask]; margin=zz[np.arange(len(t)),t]-zz[np.arange(len(t)),other]
+                      row["errors"].append(int(np.sum(pp==other)))
+                      row["margin"].append(float(margin.mean()))
+                      row["margin_quantiles"].append([float(x) for x in np.quantile(margin,[.1,.5,.9])])
+                      row["conditional_accuracy"].append(float((margin>0).mean()+0.5*(margin==0).mean()))
+                  rows.append(row)
+              out={"control":arm(a,preds[0],good[0]),"candidate":arm(b,preds[1],good[1]),
+                   "rescues":int((~good[0]&good[1]).sum()),"regressions":int((good[0]&~good[1]).sum()),
+                   "ba_delta":float(np.dot(delta,weights)),"group_bootstrap_95":[float(x) for x in np.quantile(boot,[.025,.975])],
+                   "n_bootstrap":len(boot),"n":len(truth),"groups":len(unique),"pairs":rows}
+              return out
+          
+          def test_summary():
+              import numpy as np
+              t=np.tile(np.arange(18),3); g=np.repeat(np.arange(3),18)
+              a=np.eye(18)[t]*5; b=a.copy()
+              a[0]=0; a[0,1]=5
+              b[18]=0; b[18,1]=5
+              result=paired_summary(a,b,t,g,[(0,1)])
+              assert result["rescues"]==1 and result["regressions"]==1 and abs(result["ba_delta"])<1e-12
+              assert result["pairs"][0]["errors"]==[1,1]
+              assert result["n"]==54 and result["n_bootstrap"]==4000
+              # Verify strict paired identity, all labels and equal logit shapes.
+              for bad in [a[:1],np.full_like(a,np.nan)]:
+                  try:paired_summary(bad,b,t,g,[(0,1)])
+                  except AssertionError:pass
+                  else:raise AssertionError("invalid result accepted")
+              print("NTL54_SYNTHETIC_READOUT=PASS",flush=True)
+          
+          def main():
+              p=argparse.ArgumentParser(description=__doc__)
+              p.add_argument("--train", type=Path, required=True)
+              p.add_argument("--model-snapshot", type=Path, required=True)
+              p.add_argument("--daily-free-min", type=float, required=True)
+              args=p.parse_args()
+              if os.environ.get("KAGGLE_IS_COMPETITION_RERUN"):
+                  raise SystemExit("private-only")
+              if not args.model_snapshot.is_dir(): raise SystemExit("mounted model missing")
+              expected={
+                  "model-00001-of-00003.safetensors":"4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241",
+                  "model-00002-of-00003.safetensors":"f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826",
+                  "model-00003-of-00003.safetensors":"c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965",
+              }
+              for name, digest in expected.items():
+                  with (args.model_snapshot/name).open("rb") as f:
+                      assert hashlib.file_digest(f,"sha256").hexdigest()==digest, "author weight hash mismatch"
+              print("exact_author_weight_hashes_verified=true",flush=True)
+              if not math.isfinite(args.daily_free_min) or args.daily_free_min <= 0:
+                  raise SystemExit("confirmed free quota required")
+              if hashlib.sha256(args.train.read_bytes()).hexdigest() != TRAIN_SHA:
+                  raise SystemExit("official train hash mismatch")
+              import numpy as np
+              import pandas as pd
+              import torch
+              from sklearn.model_selection import GroupKFold
+              from transformers import AutoTokenizer, AutoModelForCausalLM
+              from torch.nn import functional as F
+              assert torch.cuda.is_available() and torch.cuda.device_count()==1
+              assert torch.cuda.get_device_properties(0).total_memory >= 14*1024**3
+              data=pd.read_csv(args.train).sort_values("id").reset_index(drop=True)
+              assert len(data)==2699 and data.id.nunique()==2699 and data.prompt_id.nunique()==150 and data.model.nunique()==18
+              assert not data[["text","prompt_id","model","id"]].isna().any().any()
+              folds=list(GroupKFold(5).split(data,y=data.model,groups=data.prompt_id))
+              data["fold_id"]=-1
+              for fold,(tr,va) in enumerate(folds):
+                  assert set(data.prompt_id.iloc[tr]).isdisjoint(data.prompt_id.iloc[va])
+                  data.loc[va,"fold_id"]=fold
+              fingerprint=hashlib.sha256("\n".join(f"{r.id},{r.prompt_id},{r.model},{int(r.fold_id)}" for r in data.itertuples(index=False)).encode()).hexdigest()
+              assert fingerprint==FOLD_SHA, "fold fingerprint mismatch"
+              tok=AutoTokenizer.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False)
+              tag_ids=tags(tok)
+              labels={s:i for i,s in enumerate(sorted(data.model.astype(str).unique()))}
+              y=[labels[s] for s in data.model.astype(str)]
+              xs=[serialise(tok,s) for s in data.text.astype(str)]
+              lengths=[len(x) for x in xs]
+              tr,va=folds[FOLD]
+              raw_rows=[(str(data.prompt_id.iloc[i]),str(data.model.iloc[i]),lengths[i]) for i in tr]
+              local_plans=[rectangles(raw_rows,SEED+FOLD+epoch*100) for epoch in range(EPOCHS)]
+              counts=coverage(raw_rows,local_plans)
+              assert all(r[0]>=118 and r[1]>=58 and r[2]>=118 and r[3]>=58 for r in counts), "sibling exposure gate"
+              print("SIBLING_EXPOSURE "+json.dumps(counts),flush=True)
+              print("SAMPLER_PADDED "+json.dumps([sum(len(b)*max(raw_rows[i][2] for i in b) for b in plan) for plan in local_plans]),flush=True)
+              plans=[[list(int(tr[i]) for i in b) for b in plan] for plan in local_plans]
+              all_rows=[(str(data.prompt_id.iloc[i]),str(data.model.iloc[i]),lengths[i]) for i in range(len(data))]
+              for plan in plans:
+                  assert sorted(i for b in plan for i in b)==sorted(tr.tolist())
+              plan=[b for p0 in plans for b in p0]
+              exposures=sum(map(len,plan))
+              assert exposures==len(tr)*EPOCHS and set(y[i] for i in va)==set(range(18))
+              # Budget for both full arms, loading and final held-out inference. User's daily
+              # free budget is rechecked by the trusted launch guard; native wall is bounded.
+              assert args.daily_free_min>=240
+              test_geometry()
+              test_logits=torch.tensor([[3.,0.],[0.,3.]],device="cuda",requires_grad=True)
+              test_y=torch.tensor([0,1],device="cuda")
+              assert hn_loss(test_logits,test_y,[(0,1),(1,0)]).item()==0
+              assert hn_loss(test_logits.flip(1),test_y,[(0,1),(1,0)]).item()==4
+              deadline=time.monotonic()+WALL_CAP_SECONDS-180
+              print(json.dumps({"fold":FOLD,"train_rows":len(tr),"heldout_rows":len(va),"epochs":EPOCHS,"exposures_per_arm":exposures,"optimizer_steps_per_arm":len(plan),"source_sha256_verified":True,"fold_sha256_verified":True}),flush=True)
+              def load_model():
+                  torch.manual_seed(SEED)
+                  torch.cuda.manual_seed_all(SEED)
+                  m=AutoModelForCausalLM.from_pretrained(args.model_snapshot,local_files_only=True,trust_remote_code=False,device_map={"":0},torch_dtype=torch.float16)
+                  assert m.config.vocab_size==151936 and m.config.hidden_size==2560 and m.config.num_hidden_layers==36
+                  m.config.use_cache=False
+                  for p in m.parameters(): p.requires_grad_(False)
+                  class Adapter(torch.nn.Module):
+                      def __init__(self, base):
+                          super().__init__()
+                          self.base=base
+                          self.A=torch.nn.Parameter(torch.empty((16,base.in_features),device=base.weight.device,dtype=torch.float32))
+                          self.B=torch.nn.Parameter(torch.zeros((base.out_features,16),device=base.weight.device,dtype=torch.float32))
+                          torch.nn.init.kaiming_uniform_(self.A,a=math.sqrt(5))
+                      def forward(self,x):
+                          return self.base(x)+2.0*F.linear(F.linear(x,self.A),self.B).to(x.dtype)
+                  installed=0
+                  for layer in m.model.layers:
+                      for block,names in [(layer.self_attn,("q_proj","k_proj","v_proj","o_proj")),(layer.mlp,("gate_proj","up_proj","down_proj"))]:
+                          for name in names:
+                              original=getattr(block,name)
+                              assert isinstance(original,torch.nn.Linear)
+                              setattr(block,name,Adapter(original)); installed+=1
+                  trainable=sum(p.numel() for p in m.parameters() if p.requires_grad)
+                  assert installed==252 and trainable==33030144
+                  assert all(p.dtype==torch.float32 for p in m.parameters() if p.requires_grad)
+                  assert all(not p.requires_grad for n,p in m.named_parameters() if not (n.endswith(".A") or n.endswith(".B")))
+                  m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant":False})
+                  m.enable_input_require_grads()
+                  assert torch.cuda.memory_allocated()<12*1024**3, "base and adapters memory guard"
+                  print(json.dumps({"fp16_base_verified":True,"adapter_modules":installed,"trainable_parameters":trainable,"allocated_bytes_before_training":torch.cuda.memory_allocated()}),flush=True)
+                  return m.train()
+              results=[]; paired=[]
+              for alpha in ALPHAS:
+                  start=time.monotonic()
+                  assert start<deadline
+                  m=load_model()
+                  optim=torch.optim.AdamW((p for p in m.parameters() if p.requires_grad),lr=2e-4)
+                  tids=torch.tensor(tag_ids,device="cuda")
+                  scaler=torch.amp.GradScaler("cuda",init_scale=128.,growth_interval=100000)
+                  warmup_backoffs=0; successful_steps=0; seen_rows=0
+                  torch.cuda.reset_peak_memory_stats()
+                  def inputs(b):
+                      n=max(lengths[i] for i in b)
+                      pad=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+                      inp=torch.tensor([[pad]*(n-lengths[i])+xs[i] for i in b],device="cuda")
+                      am=torch.tensor([[0]*(n-lengths[i])+[1]*lengths[i] for i in b],device="cuda")
+                      return inp,am,(am.cumsum(-1)-1).clamp_min(0)
+                  for k,b in enumerate(plan):
+                      if time.monotonic()>deadline:raise SystemExit("full exposure deadline; no partial result")
+                      inp,am,pos=inputs(b)
+                      target=torch.tensor([y[i] for i in b],device="cuda")
+                      while True:
+                          optim.zero_grad(set_to_none=True)
+                          with torch.autocast("cuda",dtype=torch.float16):
+                              z=m(input_ids=inp,attention_mask=am,position_ids=pos,logits_to_keep=1,use_cache=False).logits[:,-1,:].float()
+                              tag=z[:,tids]
+                              loss=F.cross_entropy(tag,target)+alpha*hn_loss(tag,target,hn_edges(all_rows,b))
+                          assert torch.isfinite(loss),"nonfinite forward"
+                          scaler.scale(loss).backward();scaler.unscale_(optim)
+                          grad=torch.nn.utils.clip_grad_norm_([p for p in m.parameters() if p.requires_grad],1.)
+                          if torch.isfinite(grad):
+                              scaler.step(optim);scaler.update();successful_steps+=1;seen_rows+=len(b);break
+                          if k>=WARMUP or warmup_backoffs>=3 or scaler.get_scale()<=1:raise SystemExit("nonfinite gradient")
+                          scaler.update(new_scale=max(1.,scaler.get_scale()/2));warmup_backoffs+=1
+                          if time.monotonic()>deadline:raise SystemExit("warmup deadline")
+                      del z,tag,loss,inp,am,pos,target
+                      assert torch.cuda.max_memory_allocated()<14*1024**3
+                      if (k+1)%len(plans[0])==0:
+                          el=time.monotonic()-start
+                          projected=el*len(plan)/(k+1)
+                          remaining=deadline-time.monotonic()
+                          # Conservative projection: unfinished training and (for first arm) second full arm + validation/load allowance.
+                          need=max(0,projected-el)+300
+                          print(json.dumps({"alpha":alpha,"successful_steps":successful_steps,"rows":seen_rows,"elapsed_sec":el,"remaining_projection_sec":need}),flush=True)
+                          if need>remaining:raise SystemExit("paired full-exposure projection exceeds hard wall; no partial result")
+                  assert successful_steps==len(plan) and seen_rows==exposures
+                  optim.zero_grad(set_to_none=True)
+                  m.eval()
+                  held=[]; nll=[]; tag_mass=[]
+                  with torch.inference_mode():
+                      for off in range(0,len(va),BATCH):
+                          if time.monotonic()>deadline:raise SystemExit("heldout deadline")
+                          b=va[off:off+BATCH].tolist();inp,am,pos=inputs(b)
+                          z=m(input_ids=inp,attention_mask=am,position_ids=pos,logits_to_keep=1,use_cache=False).logits[:,-1,:].float()
+                          tag=z[:,tids]; target=torch.tensor([y[i] for i in b],device="cuda")
+                          held.extend(tag.cpu().numpy());nll.extend(F.cross_entropy(tag,target,reduction="none").cpu().tolist())
+                          tag_mass.extend((torch.logsumexp(tag,1)-torch.logsumexp(z,1)).exp().cpu().tolist())
+                  assert len(held)==len(va)
+                  paired.append(np.asarray(held,dtype=np.float32))
+                  results.append({"alpha":alpha,"successful_steps":successful_steps,"exposures":seen_rows,"elapsed_sec":time.monotonic()-start,"peak_bytes":torch.cuda.max_memory_allocated(),"conditional_nll":float(np.mean(nll)),"mean_tag_mass":float(np.mean(tag_mass)),"warmup_backoffs":warmup_backoffs})
+                  del m,optim,scaler,tids,inp,am,pos,z,tag,target
+                  torch.cuda.empty_cache()
+                  if alpha==0:
+                      # P0 is a real complete baseline. Start P2 only if the full four-arm
+                      # experimental budget fits the day share conservatively counting dual T4.
+                      measured=results[-1]["elapsed_sec"]
+                      t=np.array([y[i] for i in va]); gr=data.prompt_id.iloc[va].astype(str).to_numpy()
+                      pp=[(labels[a],labels[b]) for a,b in PAIR_NAMES]
+                      baseline=paired_summary(paired[0],paired[0],t,gr,pp)
+                      p0={"control":baseline["control"],"pairs":baseline["pairs"],"arm":results[0]}
+                      np.savez_compressed("/kaggle/working/ntl57_private_p0.npz",ids=data.id.iloc[va].astype(str).to_numpy(dtype=str),truth=t,groups=gr.astype(str),control=paired[0])
+                      print("NTL57_P0 "+json.dumps(p0,allow_nan=False),flush=True)
+                      if measured*8/60>args.daily_free_min or time.monotonic()+1.25*measured+180>deadline:
+                          print("NTL57_BUDGET_STOP",flush=True)
+                          return
+              truth=np.array([y[i] for i in va]); groups=data.prompt_id.iloc[va].astype(str).to_numpy()
+              pair_names=PAIR_NAMES
+              pairs=[(labels[a],labels[b]) for a,b in pair_names]
+              summary=paired_summary(*paired,truth,groups,pairs);summary["arms"]=results
+              summary["pair_names"]=pair_names
+              other=~np.isin(truth, sorted(set(i for pair in pairs for i in pair)))
+              summary["other_classes_net_delta"]=int(((paired[1].argmax(1)==truth).astype(int)-(paired[0].argmax(1)==truth).astype(int))[other].sum())
+              summary["advance_dev"]=bool(summary["ba_delta"]>=.02 and summary["group_bootstrap_95"][0]>0 and sum(r["errors"][1] for r in summary["pairs"])<=sum(r["errors"][0] for r in summary["pairs"]) and any(r["conditional_accuracy"][1]>r["conditional_accuracy"][0] or r["margin"][1]>r["margin"][0] for r in summary["pairs"]))
+              # Private only: exact same-row logits and labels remain in the private offline notebook.
+              # Never print or export the underlying competition IDs, rows or logits.
+              np.savez_compressed("/kaggle/working/ntl57_private_paired.npz",ids=data.id.iloc[va].astype(str).to_numpy(dtype=str),truth=truth,groups=groups.astype(str),control=paired[0],candidate=paired[1])
+              print("NTL57_AGGREGATE "+json.dumps(summary,allow_nan=False),flush=True)
+          
+          if __name__=="__main__":
+              import sys
+              if "--self-test" in sys.argv: test_summary();test_geometry();raise SystemExit(0)
+              os.environ["CUDA_VISIBLE_DEVICES"]="0"
+              roots=[Path("/kaggle/input/models/qwen-lm/qwen-3/transformers/4b-base/1"),Path("/kaggle/input/qwen-3/transformers/4b-base/1")]
+              snapshots=[p for p in roots if (p/"model-00001-of-00003.safetensors").is_file()]
+              assert len(snapshots)==1, "exact Kaggle variant mount missing"
+              train=[p for p in [Path("/kaggle/input/competitions/name-that-llm/train.csv"),Path("/kaggle/input/name-that-llm/train.csv")] if p.is_file()]
+              assert len(train)==1
+              sys.argv=["ntl40","--train",str(train[0]),"--model-snapshot",str(snapshots[0]),"--daily-free-min","__DAY_BUDGET__"]
+              main()
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl57-p0-p2-targeted-rectangles-20261222'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm',):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  v=cli('kernels','status',ref)
+                  m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',v,re.I)
+                  return m.group(1).lower() if m else 'unknown'
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']; assert len(g)==1
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>=240 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=120,max_gpu_device_min=240,paid_scaling=False,reserved_min=0)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          # Private single fold training; no submission. Verify GGA is terminal.
+          z=subprocess.run(['gh','api','repos/kolihhan/gga-kaggle/actions/runs?per_page=30'],capture_output=True,text=True,timeout=20)
+          assert z.returncode==0,'GGA inventory unavailable'
+          rs=json.loads(z.stdout)['workflow_runs']
+          assert rs and rs[0]['id']==51030312224,'GGA changed, reconcile first'
+          assert not any(x['status']!='completed' for x in rs)
+          code=Path('ntl57.py').read_text().replace('__DAY_BUDGET__',str(day))
+          compile(code,'private_pair_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL57 P0 P2 Targeted Rectangles 20261222'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=True;req.machine_shape='NvidiaTeslaT4';req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=7200;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and wire.get('machineShape')=='NvidiaTeslaT4' and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1']
+          print('one_write_begin private=true offline=true GPU=true cap=7200 seconds max_device_min=240',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          # Save accepted: record status once and leave the native job to finish.
+          # Exact target/version is frozen; never resave this ref.
+          time.sleep(10)
+          try:
+              state=read_exact()
+              print("native_v1="+state,flush=True)
+              assert state in {"QUEUED","RUNNING","PENDING","INITIALIZING","COMPLETE"}
+          except Exception as exc:
+              print("native_read_after_accept_uncertain="+type(exc).__name__,flush=True)
+              raise
+          
+          PY
+          python -m py_compile ntl57.py launch.py
+      - name: Test geometry and paired readout without credentials
+        run: |
+          python -m pip install --quiet numpy==2.2.6
+          python ntl57.py --self-test
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify terminal census and free quota then save exact private GPU run
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
