@@ -1,0 +1,124 @@
+name: NTL55 read-only reserved training census and quota
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl55-reservation-census.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  experiment:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fail closed if other repository Actions are active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other_runs=0"
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare and compile script without credentials
+        run: |
+          set -eu
+          umask 077
+          cat > clearance.py <<'PY'
+          import csv, hashlib, io, json, math, re, subprocess, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiListKernelSessionOutputRequest, ApiGetKernelSessionStatusRequest
+          )
+          def cli(*argv):
+              r=subprocess.run(['kaggle',*argv],capture_output=True,text=True,timeout=20)
+              assert r.returncode==0, 'kaggle_read_only_query_failed'
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          def normalize(entry):
+              d=json.loads(entry.to_json())
+              raw=str(d.get('ref') or getattr(entry,'ref','') or '').strip().lower()
+              raw=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',raw).strip('/')
+              if not raw:
+                  who=str(d.get('authorSlug') or d.get('userName') or '').lower()
+                  name=str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                  raw=who+'/'+name
+              assert re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+',raw) and '..' not in raw, 'owned_catalog_unrecognized_ref_keys_'+str(sorted(d))
+              return raw
+          catalog={}
+          refs=set()
+          seen=set()
+          token=None
+          for _ in range(12):
+              response=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=token,page_size=50)
+              assert response is not None,'catalog_response_missing'
+              for entry in response.kernels or []:
+                  catalog[normalize(entry)]=str(entry.title)
+              refs.update(catalog)
+              token=response.next_page_token
+              if not token: break
+              assert token not in seen,'catalog_page_token_repeated'
+              seen.add(token)
+          else: raise RuntimeError('catalog_token_pagination_not_exhausted')
+          assert refs, 'owned_competition_catalog_empty_unknown'
+          from concurrent.futures import ThreadPoolExecutor
+          def state(ref):
+              raw=cli('kernels','status',ref)
+              m=re.search(r'\b(complete|completed|succeeded|success|error|failed|cancelled|canceled|queued|running|pending)\b',raw,re.I)
+              return ref,(m.group(1).lower() if m else 'unknown')
+          assert all(v.startswith('kolihhan/') for v in refs)
+          # Read all owned NTL refs once; no launch, no log/output fetch;
+          # exact identity and current state do not imply assignment release.
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              states=list(pool.map(state,sorted(refs)))
+          pending=[(ref,s) for ref,s in states if s not in terminal]
+          relevant=[(ref,s) for ref,s in states if re.search(r'contrast|p[0-3](?:[-_]|$)|exp54|paired|tag-budget|lora|full-exposure',ref,re.I)]
+          print('owned_catalog_checked='+str(len(refs))+' nonterminal='+str(len(pending)),flush=True)
+          print('nonterminal_refs='+json.dumps(pending),flush=True)
+          print('relevant_training_refs='+json.dumps(relevant),flush=True)
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False, 'paid_scaling_or_unknown'
+          from datetime import datetime,timezone
+          quota=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU']
+          assert len(quota)==1 and quota[0].get('refreshAt'), 'quota_reset_unknown'
+          f=quota[0]
+          now=datetime.now(timezone.utc)
+          reset=datetime.fromisoformat(f['refreshAt'])
+          assert now < reset and isinstance(f.get('remaining'),str), 'quota_window_unknown'
+          remaining=float(f['remaining'].removesuffix('h'))
+          assert math.isfinite(remaining) and remaining>=0 and f['remaining'].endswith('h')
+          print('prelaunch_budget='+json.dumps(dict(time=now.isoformat(),remaining=f['remaining'],total=f['total'],reset=reset.isoformat(),daily_gpu_h=round(remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),2),allocated_gpu_h=0,paid_scaling=False)),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          for receipt in ('60037620','59899802'):
+              rows=[r for r in ledger if r.get('ref')==receipt]
+              assert len(rows)==1,'known_official_receipt_unavailable'
+              receipt_state=str(rows[0].get('status','')).rsplit('.',1)[-1].upper()
+              assert receipt_state in {'PENDING','COMPLETE','COMPLETED','ERROR','FAILED','RUNNING','SUBMITTED','CANCELLED'},'unknown_receipt_state'
+              score=str(rows[0].get('publicScore') or '')
+              assert not score or re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',score), 'non_numeric_score'
+              print('official_'+receipt+'='+receipt_state+' public='+score,flush=True)
+          from datetime import timedelta
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          day_receipts=[]
+          for row in ledger:
+              t=datetime.fromisoformat(row['date'].replace('Z','+00:00'))
+              t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(row['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:
+                  day_receipts.append(row['ref'])
+          print('myt_day_receipts='+json.dumps(day_receipts),flush=True)
+          print('NTL55 read-only finished; no release inferred, no native write, no model experiment.',flush=True)
+          PY
+          python -m py_compile clearance.py
+      - name: Read current native state and quota
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u clearance.py
