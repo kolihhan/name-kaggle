@@ -1,7 +1,14 @@
 # NTL current status
 > Read [CONTEXT.md](CONTEXT.md) first. Below the current entry is historical evidence only.
 
-## Current · Dot V3 · NTL-20261223-1100 · 11:00 MYT
+## Current · NTL63 terminal · 2026-12-23 MYT
+
+- [Run 51236425583](https://github.com/kolihhan/name-kaggle/actions/runs/51236425583/job/158262023203) SUCCESS, private offline kolihhan/ntl63-frozen-oof-20261223 #154252975 v1 COMPLETE. [Source b3bdda3](https://github.com/kolihhan/name-kaggle/blob/b3bdda38caaaf161f66bbda32776e6f979a65824/research/ntl_oof.py). Both censuses terminal (50 NTL, 8 GGA), paid scaling off, free GPU minutes 1521.148 → 1506.194, reset Dec 26 00:00 UTC. Native timed section 871.49s. No submission, #60037620 .752 remains Public-only anchor.
+- Frozen Qwen3-4B-Base, 2699 rows, 150 prompts, 18 labels. Locked GroupKFold 5, historical DEV. Fold-local logistic probe, final token, 512 max. Last only BA .249659, NLL 2.329792, top 1/2/3/5 hits 674/1175/1510/1947. Depth 18 + last BA .324136, NLL 2.068103, hits 875/1360/1729/2188. Paired BA +.074477 [+.058933,+.090037], 4000 prompt resamples, zero skipped. Rescued 367 / regressed 166. Fold deltas +.09630,+.05926,+.07407,+.08889,+.05383.
+- Cache ntl63_features.npz (ID, fold, normalized mid + last, spec) 55429202 bytes SHA256 73b3115bfd13fbfa97d62382a89c919cabdb404d9b0f93d74349f7848320579c. Private ntl63_oof.npz contains both scores, IDs, labels, prompts and matrices. Cache and OOF read back in kernel. Mount exact private v1 outputs on CPU, verify digest and ID alignment. Never export private rows.
+- Keep multidepth as local control. Next CPU check mid alone vs concat to isolate whether last adds value, plus predeclared length and hard-family slices. No broad probe sweeps. NTL62 GPU remains parked. No claim of independent holdout, Paysis complementarity, or leaderboard gain.
+
+## Previous · Dot V3 · NTL-20261223-1100 · 11:00 MYT
 
 - Task 6b1447d5cd4c8191bf4d4665da20036b; scheduled 11:00 MYT; execution evidence 2026-12-23T02:58:38.539Z; input HEAD 60a7458f793f04505b505f277ccee7900830e13f, STATUS 0709a04f5ed429b5f280cee4947f6f44039b13a4. Read current rules, context, AGENTS, STATUS, public visibility, evaluation/doctrine, README and shared lessons. NTL61 exact readback workflow remains absent/pending original approval; no duplicate request or launch. Both public Actions in-progress pages showed zero, not authenticated whole-repo queued/pending/native census. Current free/occupancy/ledger UNKNOWN; historical .752 #60037620, last shared 1561.689 device-min at 01:21 MYT. No GPU, native write or submission.
 
