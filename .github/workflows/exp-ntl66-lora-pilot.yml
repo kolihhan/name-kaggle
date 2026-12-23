@@ -32,13 +32,19 @@ on:
         required: true
         default: "8"
       dry_run:
-        description: "Validate shard hashes and config without launching GPU training"
+        description: "Validate paths & shard availability without launching GPU training"
+        type: boolean
+        required: false
+        default: false
+      execute_kernel:
+        description: "Actually call save_kernel on Kaggle T4 (false = preflight only)"
         type: boolean
         required: false
         default: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ntl66-lora-pilot-${{ github.event.inputs.arm }}
@@ -57,10 +63,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install lightweight validation dependencies
+      - name: Install Kaggle SDK and lightweight self-check dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pandas scikit-learn kaggle
+          pip install "kaggle==2.2.5" numpy pandas scikit-learn
 
       - name: Run local syntax and metric self-check
         run: |
@@ -77,85 +83,217 @@ jobs:
           print("NTL66 self-check PASSED:", m)
           EOF
 
-      - name: Configure Kaggle credentials (never echoed)
+      - name: Preflight quota check and single-shot Private Offline T4 launch
         env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-        run: |
-          test -n "$KAGGLE_USERNAME"
-          test -n "$KAGGLE_KEY"
-          mkdir -p ~/.kaggle
-          python - <<'EOF'
-          import json, os
-          with open(os.path.expanduser("~/.kaggle/kaggle.json"), "w") as f:
-              json.dump({"username": os.environ["KAGGLE_USERNAME"], "key": os.environ["KAGGLE_KEY"]}, f)
-          EOF
-          chmod 600 ~/.kaggle/kaggle.json
-
-      - name: Package and push Private Offline T4 kernel
-        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           ARM: ${{ github.event.inputs.arm }}
           MAX_LENGTH: ${{ github.event.inputs.max_length }}
           EPOCHS: ${{ github.event.inputs.epochs }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size }}
           GRAD_ACCUM: ${{ github.event.inputs.grad_accum_steps }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
-          # Set these repo Variables to match NTL63's locked kernel/dataset slugs
-          MODEL_DIR: ${{ vars.NTL_QWEN3_4B_BASE_DIR }}
-          DATA_PATH: ${{ vars.NTL_DEV_DATA_PATH }}
-          SHARDS_JSON: ${{ vars.NTL63_LOCKED_SHARDS_JSON }}
-          KAGGLE_USER: ${{ secrets.KAGGLE_USERNAME }}
+          EXECUTE_KERNEL: ${{ github.event.inputs.execute_kernel }}
         run: |
-          set -euo pipefail
-          test -n "${MODEL_DIR:-}" || { echo "Missing repo var NTL_QWEN3_4B_BASE_DIR"; exit 1; }
-          test -n "${DATA_PATH:-}" || { echo "Missing repo var NTL_DEV_DATA_PATH"; exit 1; }
-          test -n "${SHARDS_JSON:-}" || { echo "Missing repo var NTL63_LOCKED_SHARDS_JSON"; exit 1; }
+          python - <<'PYEOF'
+          import json
+          import os
+          import sys
+          import textwrap
+          import time
+          from pathlib import Path
 
-          SLUG="ntl66-lora-pilot-${ARM//_/-}"
-          mkdir -p build_kernel
-          cp research/ntl66_lora_pilot.py build_kernel/
+          from kaggle.api.kaggle_api_extended import KaggleApi
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+              KernelExecutionType,
+          )
 
-          cat > build_kernel/run_entrypoint.py <<EOF
+          assert os.environ.get("KAGGLE_API_TOKEN"), "Missing secret KAGGLE_API_TOKEN"
+          arm = os.environ["ARM"]
+          max_length = int(os.environ["MAX_LENGTH"])
+          epochs = int(os.environ["EPOCHS"])
+          batch_size = int(os.environ["BATCH_SIZE"])
+          grad_accum = int(os.environ["GRAD_ACCUM"])
+          dry_run = os.environ["DRY_RUN"] == "true"
+          execute_kernel = os.environ["EXECUTE_KERNEL"] == "true"
+
+          slug_name = f"ntl66-lora-pilot-{arm.replace('_', '-')}-20261223"
+          owner = "kolihhan"
+          full_slug = f"{owner}/{slug_name}"
+          title = f"NTL66 LoRA Pilot {arm} 20261223"
+
+          api = KaggleApi()
+          api.authenticate()
+          client = api.build_kaggle_client()
+
+          # 1. Quota guard (never spend paid quota)
+          quota = api.quota_view().gpu_quota
+          print(json.dumps({
+              "is_pay_to_scale_enabled": quota.is_pay_to_scale_enabled,
+              "time_reserved": quota.time_reserved,
+              "remaining": quota.remaining,
+              "daily_share_min": getattr(quota, "daily_share_min", None),
+          }))
+          if quota.is_pay_to_scale_enabled is not False:
+              raise SystemExit("ABORT: pay-to-scale is enabled.")
+          if float(quota.remaining or 0) <= 0:
+              raise SystemExit("ABORT: no free GPU quota remaining.")
+          if float(quota.time_reserved or 0) != 0:
+              raise SystemExit("ABORT: active reserved GPU time detected.")
+
+          # 2. Check no existing kernel with same slug/title
+          existing = api.kernels_list_with_response(mine=True, search=slug_name)
+          for k in getattr(existing, "kernels", []) or []:
+              if getattr(k, "ref", "") == full_slug or getattr(k, "title", "").lower() == title.lower():
+                  raise SystemExit(f"ABORT: existing kernel found: {getattr(k, 'ref', '')}")
+
+          # 3. Build self-contained script matching NTL63 offline mount detection
+          pilot_code = Path("research/ntl66_lora_pilot.py").read_text(encoding="utf-8")
+          wrapper_code = textwrap.dedent(f'''
+          import json
+          from pathlib import Path
+          import pandas as pd
+
+          # Write pilot module
+          Path("ntl66_lora_pilot.py").write_text({pilot_code!r}, encoding="utf-8")
+
+          # Auto-detect mounted Qwen3-4B-Base directory (matching NTL63)
+          model_candidates = [
+              Path("/kaggle/input/models/qwen-lm/qwen-3/transformers/4b-base/1"),
+              Path("/kaggle/input/qwen-3/transformers/4b-base/1"),
+          ]
+          model_dir = next((p for p in model_candidates if (p / "model-00001-of-00003.safetensors").is_file()), None)
+          if model_dir is None:
+              raise FileNotFoundError(f"Qwen3-4B-Base shard not found in {{model_candidates}}")
+
+          # Auto-detect mounted Name That LLM train.csv (matching NTL63)
+          data_candidates = [
+              Path("/kaggle/input/competitions/name-that-llm/train.csv"),
+              Path("/kaggle/input/name-that-llm/train.csv"),
+          ]
+          data_path = next((p for p in data_candidates if p.is_file()), None)
+          if data_path is None:
+              raise FileNotFoundError(f"train.csv not found in {{data_candidates}}")
+
+          df_head = pd.read_csv(data_path, nrows=3)
+          cols = list(df_head.columns)
+          print("NTL66_DATA_COLS", json.dumps(cols))
+
+          # Resolve canonical column names safely
+          text_col = next(c for c in ("text", "passage", "response", "content") if c in cols)
+          label_col = next(c for c in ("label", "model", "target", "class") if c in cols)
+          group_col = next(c for c in ("prompt_id", "prompt", "group_id", "id") if c in cols)
+
+          # Ensure integer labels 0..17 if string labels are present
+          df_full = pd.read_csv(data_path)
+          if not pd.api.types.is_integer_dtype(df_full[label_col]):
+              classes = sorted(df_full[label_col].astype(str).unique())
+              mapping = {{name: idx for idx, name in enumerate(classes)}}
+              df_full["__label_int__"] = df_full[label_col].astype(str).map(mapping)
+              label_col_use = "__label_int__"
+              print("NTL66_LABEL_MAP", json.dumps(mapping))
+          else:
+              label_col_use = label_col
+
+          norm_csv = Path("/kaggle/working/ntl66_train_norm.csv")
+          df_full.to_csv(norm_csv, index=False)
+
           import subprocess, sys
           cmd = [
               sys.executable, "ntl66_lora_pilot.py",
-              "--arm", "${ARM}",
-              "--model-dir", "${MODEL_DIR}",
-              "--data-path", "${DATA_PATH}",
+              "--arm", {arm!r},
+              "--model-dir", str(model_dir),
+              "--data-path", str(norm_csv),
               "--output-dir", "/kaggle/working/ntl66_out",
-              "--expected-shards-json", "${SHARDS_JSON}",
-              "--max-length", "${MAX_LENGTH}",
-              "--epochs", "${EPOCHS}",
-              "--batch-size", "${BATCH_SIZE}",
-              "--grad-accum-steps", "${GRAD_ACCUM}",
+              "--text-col", text_col,
+              "--label-col", label_col_use,
+              "--group-col", group_col,
+              "--max-length", "{max_length}",
+              "--epochs", "{epochs}",
+              "--batch-size", "{batch_size}",
+              "--grad-accum-steps", "{grad_accum}",
+              "--gpu-budget-minutes", "{float(quota.remaining or 1506.194):.3f}",
           ]
-          if "${DRY_RUN}" == "true":
+          if {dry_run!r}:
               cmd.append("--dry-run")
-          raise SystemExit(subprocess.call(cmd))
-          EOF
+          print("NTL66_CMD", json.dumps(cmd))
+          rc = subprocess.call(cmd)
+          out_json = Path("/kaggle/working/ntl66_out") / f"ntl66_{arm}_fold0_result.json"
+          if out_json.is_file():
+              print("NTL66_RESULT " + out_json.read_text(encoding="utf-8").replace("\\n", " "))
+          raise SystemExit(rc)
+          ''').lstrip()
 
-          cat > build_kernel/kernel-metadata.json <<EOF
-          {
-            "id": "${KAGGLE_USER}/${SLUG}",
-            "title": "NTL66 LoRA Pilot (${ARM})",
-            "code_file": "run_entrypoint.py",
-            "language": "python",
-            "kernel_type": "script",
-            "is_private": true,
-            "enable_gpu": true,
-            "enable_internet": false,
-            "machine_shape": "NvidiaTeslaT4",
-            "model_sources": ["qwen-lm/qwen-3/transformers/4b-base/1"]
-          }
-          EOF
+          if not execute_kernel:
+              print(json.dumps({
+                  "status": "preflight_ok_not_launched",
+                  "slug": full_slug,
+                  "arm": arm,
+                  "max_length": max_length,
+                  "epochs": epochs,
+                  "remaining_gpu_min": float(quota.remaining or 0),
+              }))
+              raise SystemExit(0)
 
-          echo "Prepared private offline T4 kernel metadata for ${KAGGLE_USER}/${SLUG}"
-          # Deliberate safety guard: require explicit manual approval or uncomment after attaching datasets:
-          # kaggle kernels push -p build_kernel
+          req = ApiSaveKernelRequest(
+              slug=full_slug,
+              new_title=title,
+              text=wrapper_code,
+              language="python",
+              kernel_type="script",
+              is_private=True,
+              enable_gpu=True,
+              enable_tpu=False,
+              enable_internet=False,
+              machine_shape="NvidiaTeslaT4",
+              session_timeout_seconds=3600,
+              kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL,
+              model_data_sources=["qwen-lm/qwen-3/transformers/4b-base/1"],
+              competition_data_sources=["name-that-llm"],
+              kernel_data_sources=[],
+          )
 
-      - name: Upload prepared kernel bundle as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ntl66-kernel-bundle-${{ github.event.inputs.arm }}
-          path: build_kernel/
-          retention-days: 14
+          try:
+              resp = client.kernels.kernels_api_client.save_kernel(req)
+          except Exception as exc:
+              print(f"write_uncertain_no_resave={exc!r}")
+              raise SystemExit(2)
+
+          print("NTL66_SAVED", json.dumps({
+              "ref": getattr(resp, "ref", None),
+              "versionNumber": getattr(resp, "version_number", None),
+              "kernelId": getattr(resp, "kernel_id", None),
+          }))
+
+          # Poll status (up to 80 x 45s = 60 min)
+          terminal_ok = {"COMPLETE", "COMPLETED", "SUCCEEDED", "SUCCESS"}
+          terminal_bad = {"ERROR", "FAILED", "CANCELED", "CANCELLED"}
+          for i in range(80):
+              time.sleep(45)
+              st_req = ApiGetKernelSessionStatusRequest(
+                  user_name=owner, kernel_slug=slug_name, version_label="v1"
+              )
+              st_resp = client.kernels.kernels_api_client.get_kernel_session_status(st_req)
+              status = str(getattr(st_resp, "status", "")).upper().split(".")[-1]
+              print(f"[poll {i+1}/80] status={status}")
+              if status in terminal_ok:
+                  out_req = ApiListKernelSessionOutputRequest(
+                      user_name=owner, kernel_slug=slug_name, version_label="v1"
+                  )
+                  out_resp = client.kernels.kernels_api_client.list_kernel_session_output(out_req)
+                  log_text = str(getattr(out_resp, "log", "") or "")
+                  for line in log_text.splitlines():
+                      if "NTL66_RESULT " in line or "NTL66_DATA_COLS" in line or "NTL66_LABEL_MAP" in line:
+                          print(line)
+                  post_q = api.quota_view().gpu_quota
+                  print("post_remaining_min=", post_q.remaining)
+                  raise SystemExit(0)
+              if status in terminal_bad:
+                  print("native_failed_stop_no_resave")
+                  raise SystemExit(1)
+
+          raise SystemExit("readback time budget reached")
+          PYEOF
