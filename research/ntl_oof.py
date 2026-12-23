@@ -5,6 +5,9 @@ No NTL adapter, fitted feature bank, external predictions or prompt IDs as featu
 import hashlib
 import json
 import sys
+import tempfile
+import time
+from threadpoolctl import threadpool_limits
 from pathlib import Path
 
 import numpy as np
@@ -46,26 +49,35 @@ def extract(root, texts):
     for i, expected in enumerate(SHARDS, 1):
         with (root / f'model-{i:05d}-of-00003.safetensors').open('rb') as handle:
             require(hashlib.file_digest(handle, 'sha256').hexdigest() == expected, 'wrong checkpoint')
+    require(torch.cuda.is_available(), 'need GPU for first extraction')
     tok = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
+    tok.padding_side = 'right'
+    if tok.pad_token_id is None:
+        tok.pad_token = tok.eos_token
     model = AutoModel.from_pretrained(root, local_files_only=True, trust_remote_code=False,
-                                      torch_dtype=torch.float32, use_safetensors=True).cpu().eval()
+                                      torch_dtype=torch.float16, use_safetensors=True, device_map={'':0}).eval()
     require(model.config.model_type == 'qwen3' and len(model.layers) == 36, 'wrong architecture')
     # Collect two final-position vectors without retaining all hidden states.
     cache = {}
     def capture(_, __, output):
         h = output[0] if isinstance(output, tuple) else output
-        cache['mid'] = h[0, -1].clone()
+        cache['mid'] = h[idx, ends].float()
     hook = model.layers[17].register_forward_hook(capture)
     rows = []
     try:
         with torch.inference_mode():
-            for text in texts:
-                inputs = tok(text, return_tensors='pt', truncation=True, max_length=512)
-                last = model(**inputs, use_cache=False).last_hidden_state[0,-1]
-                rows.append(torch.nn.functional.normalize(torch.stack([cache.pop('mid'), last]), dim=1).numpy())
+            order = np.argsort(texts.str.len().to_numpy(), kind='stable')
+            for start in range(0,len(order),8):
+                inputs = tok(texts.iloc[order[start:start+8]].tolist(), return_tensors='pt',
+                             truncation=True, max_length=512, padding=True).to('cuda')
+                ends = inputs['attention_mask'].sum(1)-1
+                idx = torch.arange(len(ends), device='cuda')
+                last = model(**inputs, use_cache=False).last_hidden_state[idx,ends].float()
+                pair = torch.stack([cache.pop('mid'), last], dim=1)
+                rows.append(torch.nn.functional.normalize(pair,dim=2).cpu().numpy())
     finally:
         hook.remove()
-    return np.stack(rows)
+    return np.concatenate(rows)[np.argsort(order)]
 
 
 def predict(x, y, folds):
@@ -98,9 +110,11 @@ def paired(y, groups, a, b):
     np.add.at(change, (gi,y), win.astype(int)-old.astype(int))
     weights = np.random.default_rng(20261223).multinomial(len(g), np.ones(len(g))/len(g), 4000)
     denominators = weights @ n
-    require((denominators > 0).all(), 'bootstrap missing class')
+    valid = (denominators > 0).all(axis=1)
+    require(valid.any(), 'no complete bootstrap replicates')
+    weights, denominators = weights[valid], denominators[valid]
     delta = ((weights @ change)/denominators).mean(1)
-    return dict(rescues=int((win & ~old).sum()), regressions=int((old & ~win).sum()),
+    return dict(valid_draws=int(valid.sum()), skipped=int((~valid).sum()), rescues=int((win & ~old).sum()), regressions=int((old & ~win).sum()),
                 delta_ba=float((change.sum(0)/n.sum(0)).mean()),
                 ci95=np.quantile(delta,[.025,.975]).tolist())
 
@@ -118,6 +132,24 @@ def evaluate(d, f, features):
                         last_cm=confusion_matrix(y,a.argmax(1)), multi_cm=confusion_matrix(y,b.argmax(1)))
 
 
+def cached(path, d, f, compute):
+    ids = d.id.to_numpy(dtype=str)
+    spec = json.dumps([TRAIN,SPLIT,SHARDS,'raw512-last-token-l2-depth18-final-fp16-v1'])
+    if not path.exists():
+        x = compute()
+        require(x.shape==(len(d),2,2560) and np.isfinite(x).all(), 'bad extraction')
+        with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as tmp:
+            np.savez(tmp, id=ids, fold=f, features=x, spec=spec)
+        Path(tmp.name).replace(path)
+    with np.load(path, allow_pickle=False) as src:
+        require(src['spec'].item()==spec and np.array_equal(src['id'],ids)
+                and np.array_equal(src['fold'],f), 'cache provenance or ID mismatch')
+        x = src['features']
+        require(x.shape==(len(d),2,2560) and np.isfinite(x).all() and
+                np.allclose(np.linalg.norm(x,axis=-1),1,atol=1e-4),'invalid cache vectors')
+        return x
+
+
 def self_test():
     rng = np.random.default_rng(12)
     d = pd.DataFrame(dict(id=np.arange(2700), prompt_id=np.repeat(np.arange(150),18),
@@ -132,6 +164,22 @@ def self_test():
     altered[f==0] = (altered[f==0]+1)%18
     require(np.allclose(predict(x[:,1],altered,f)[f==0],a[f==0]), 'label leakage')
     require(data['multi_cm'].sum()==2699 and np.isfinite(b).all(), 'coverage')
+    rare = np.array([0,0,0,1])
+    probs = np.eye(2)[rare]
+    check = paired(rare,np.arange(4),probs,probs)
+    require(0 < check['skipped'] < 4000 and check['ci95']==[0.,0.], 'absent class')
+    with tempfile.TemporaryDirectory() as t:
+        path = Path(t)/'cache.npz'
+        v = np.zeros((4,2,2560),dtype=np.float32)
+        v[:,:,0] = 1
+        cached(path,d.iloc[:4],f[:4],lambda:v)
+        require(np.array_equal(v,cached(path,d.iloc[:4],f[:4],None)), 'cache replay')
+        try:
+            cached(path,d.iloc[:4][::-1],f[:4],None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted shuffled ids')
     print('Synthetic only: fold isolation, pooled BA, paired null and coverage passed')
 
 
@@ -145,7 +193,18 @@ if __name__ == '__main__':
         f = split(d)
         rows = '\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r,i in zip(d.itertuples(),f))
         require(hashlib.sha256(rows.encode()).hexdigest()==SPLIT, 'split drift')
-        report, data = evaluate(d, f, extract(root,d.text))
+        started = time.monotonic()
+        cache_file = out.with_name('ntl63_features.npz')
+        features = cached(cache_file,d,f,lambda:extract(root,d.text))
+        with threadpool_limits(limits=2):
+            report, data = evaluate(d, f, features)
+        report['seconds'] = round(time.monotonic()-started,2)
+        report['cache_bytes'] = cache_file.stat().st_size
+        report['cache_sha256'] = hashlib.sha256(cache_file.read_bytes()).hexdigest()
+        require(report['paired']['valid_draws'] >= 3800, 'insufficient full support')
         with out.open('xb') as handle:
             np.savez_compressed(handle, **data)
-        print(json.dumps(report))
+        with np.load(out,allow_pickle=False) as saved:
+            require(np.array_equal(saved['id'],data['id']) and
+                    metrics(saved['truth'],saved['multi'])==report['multi'], 'OOF replay')
+        print('NTL63_RESULT '+json.dumps(report),flush=True)
