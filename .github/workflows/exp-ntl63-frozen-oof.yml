@@ -1,0 +1,212 @@
+name: NTL63 frozen five-fold Qwen probe and private embedding cache
+# Last vs mid+last. Advance only if pooled delta BA >= .002 and prompt lower95 >0 with cross-fold support.
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl63-frozen-oof.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 78
+    steps:
+      - name: Repository-wide in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending; do
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+            for id in $ids; do test "$id" = "$GITHUB_RUN_ID"; done
+            echo "$state other runs=0"
+          done
+      - name: Verify immutable source and run synthetic isolation checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENBLAS_NUM_THREADS: 1
+        run: |
+          set -eu
+          gh api -H 'Accept: application/vnd.github.raw+json' repos/kolihhan/name-kaggle/contents/research/ntl_oof.py?ref=b3bdda38caaaf161f66bbda32776e6f979a65824 > ntl63.py
+          echo '964f3d1e4c099fd02c2b956bca02afb46dd6cb16' | grep -Fx "$(git hash-object ntl63.py)"
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl63-frozen-oof-20261223'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>0 and day>=120 and math.isfinite(day)
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=60,max_gpu_device_min=120,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          for repo in ('name-kaggle','gga-kaggle'):
+              for phase in ['in_progress','queued','pending','waiting','requested']:
+                  ids=subprocess.check_output(['gh','api','--paginate',f'repos/kolihhan/{repo}/actions/runs?status={phase}&per_page=100','--jq','.workflow_runs[].id'],text=True,timeout=25).split()
+                  assert all(repo=='name-kaggle' and x==os.environ['GITHUB_RUN_ID'] for x in ids),'other active Action'
+              print(repo,'other active=0',flush=True)
+          code=Path('ntl63.py').read_text()
+          code=code.replace("if __name__ == '__main__':", """
+          base=Path('/kaggle/input')
+          train,=[p for p in (base/'competitions/name-that-llm/train.csv',base/'name-that-llm/train.csv') if p.is_file()]
+          model,=[p for p in (base/'models/qwen-lm/qwen-3/transformers/4b-base/1',base/'qwen-3/transformers/4b-base/1') if (p/'model-00001-of-00003.safetensors').is_file()]
+          sys.argv=['ntl63',str(train),str(model),'/kaggle/working/ntl63_oof.npz']
+          if __name__ == '__main__':""")
+          compile(code,'frozen_probe','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target; req.new_title='NTL63 Frozen OOF 20261223'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=True;req.machine_shape='NvidiaTeslaT4';req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=3600;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']
+          req.kernel_data_sources=[]
+          req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json());assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and wire.get('machineShape')=='NvidiaTeslaT4' and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert not wire.get('kernelDataSources') and wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1']
+          print('one_write_begin private=true offline=true GPU=true cap=3600 seconds max_device_min=120',flush=True)
+          with api.build_kaggle_client() as c:
+              try: response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output: return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try: events=json.loads(raw)
+              except ValueError: events=None
+              if isinstance(events,list): raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          for _ in range(80):
+              time.sleep(45)
+              status=read_exact()
+              print('native_v1='+status,flush=True)
+              if status=='COMPLETE':
+                  lines=read_exact(True)
+                  result,=[json.loads(line.split('NTL63_RESULT ',1)[1]) for line in lines if line.startswith('NTL63_RESULT ')]
+                  assert set(result)=={'multi','last','paired','fold_ba_delta','seconds','cache_bytes','cache_sha256'}
+                  assert re.fullmatch('[0-9a-f]{64}',result['cache_sha256'])
+                  assert 55000000<result['cache_bytes']<70000000
+                  print('OOF_METRICS='+json.dumps(result),flush=True)
+                  break
+              if status in ('ERROR','FAILED','CANCELED','CANCELLED'):
+                  print('native_failed_stop_no_resave')
+                  raise SystemExit(1)
+          else: raise SystemExit('readback time budget reached')
+          q=api.quota_view().gpu_quota
+          print('post_remaining_min=',round((q.total_time_allowed-q.time_used).total_seconds()/60,3))
+          PY
+          python -m py_compile ntl63.py launch.py
+          python -m pip install --quiet numpy==2.2.6 pandas==2.2.3 scikit-learn==1.6.1
+          python ntl63.py --self-test
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Verify terminal census and free quota then save exact private GPU run
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
