@@ -1,0 +1,117 @@
+# NTL67 single-factor contract regression for owner-added LoRA pilot e98aba9.
+# Hypothesis: original comparison changes adapter support and RNG/head/batch order
+# in addition to depth; mid index 19 differs from NTL63 exact hook layer17.
+# Tiny random Qwen3 architecture, same 36 layers, no training data/model downloads.
+# Control original config from AST; treatment common layers0..17, independent RNGs,
+# actual target hidden index18. Verify equal params, initial head, minibatch order,
+# nonzero finite adapter/head grads, exact hook semantics. Engineering-only; no BA.
+name: NTL67 paired LoRA contract preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl67-lora-contract-preflight.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  contract:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Whole-repository in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --quiet transformers==4.53.3 peft==0.16.0 accelerate==1.8.1 numpy==1.26.4
+      - name: Actual tiny Qwen3 adapter contract test, no competition data
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          python - <<'PY'
+          import ast,hashlib,json,urllib.request,types,re,sys
+          import torch
+          from torch import nn
+          from torch.utils.data import DataLoader
+          from transformers import Qwen3Config,Qwen3Model
+          from peft import LoraConfig,get_peft_model
+          torch.set_num_threads(2)
+          ref='e98aba9b0567642afc63ac89f825c00a66b56732'
+          raw=urllib.request.urlopen('https://raw.githubusercontent.com/kolihhan/name-kaggle/'+ref+'/research/ntl66_lora_pilot.py',timeout=25).read()
+          assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()=='8e30322cd5b07fc57fd571302c295c8406acec50'
+          tree=ast.parse(raw)
+          run=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='run_pilot')
+          def assignment(name):
+              return next(n for n in run.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in n.targets))
+          nodes=[assignment(n) for n in ('target_modules','layers_to_transform','lora_cfg')]
+          pool_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='mean_pool_hidden')
+          scope={}
+          exec(compile(ast.Module(body=[pool_node],type_ignores=[]),'<pool>','exec'),scope)
+          pool=scope['mean_pool_hidden']
+          # Tiny random Qwen3 with real 36 layer structure; no pretrained weights, no competition rows.
+          def make(arm,corrected=False):
+              torch.manual_seed(42)
+              cfg=types.SimpleNamespace(layer_idx=-1 if arm=='last' else 18,lora_r=4,lora_alpha=8,lora_dropout=.05)
+              conf=Qwen3Config(vocab_size=128,hidden_size=32,intermediate_size=64,num_hidden_layers=36,num_attention_heads=4,num_key_value_heads=2,head_dim=8,max_position_embeddings=64,use_cache=False)
+              model=Qwen3Model(conf)
+              captured={}
+              h17=model.layers[17].register_forward_hook(lambda m,i,o: captured.__setitem__(17,o[0] if isinstance(o,tuple) else o))
+              h18=model.layers[18].register_forward_hook(lambda m,i,o: captured.__setitem__(18,o[0] if isinstance(o,tuple) else o))
+              env={'cfg':cfg,'LoraConfig':LoraConfig}
+              exec(compile(ast.Module(body=nodes,type_ignores=[]),'<original config>','exec'),env)
+              if corrected:
+                  # Equal active adapter support and identical rate/rank/dropout across arms.
+                  env['lora_cfg'].layers_to_transform=list(range(18))
+              bb=get_peft_model(model,env['lora_cfg'])
+              if corrected:torch.manual_seed(991)
+              head=nn.Linear(32,18)
+              gen=torch.Generator().manual_seed(2718) if corrected else None
+              batch_order=torch.cat(list(DataLoader(list(range(32)),batch_size=2,shuffle=True,generator=gen))).tolist()
+              hw=head.weight.detach().clone()
+              lora={n:p for n,p in bb.named_parameters() if p.requires_grad}
+              layers=sorted({int(re.search(r'\.layers\.(\d+)\.',n).group(1)) for n in lora})
+              bb.eval()
+              ids=torch.tensor([[3,11,8,0],[7,9,4,2]])
+              mask=torch.tensor([[1,1,1,0],[1,1,1,1]])
+              out=bb(input_ids=ids,attention_mask=mask,output_hidden_states=True)
+              # actual anchor was NTL63 hook on model.layers[17] (post layer 18 one-based).
+              eq17=torch.equal(out.hidden_states[18],captured[17])
+              eq18=torch.equal(out.hidden_states[19],captured[18])
+              mismatch=float((out.hidden_states[19]-captured[17]).abs().max())
+              assert eq17 and eq18 and mismatch>0
+              hs=out.hidden_states[-1] if arm=='last' else out.hidden_states[18 if corrected else 19]
+              loss=nn.functional.cross_entropy(head(pool(hs,mask).float()),torch.tensor([0,1]))
+              loss.backward()
+              active=sum(p.grad is not None and torch.isfinite(p.grad).all().item() and p.grad.abs().sum().item()>0 for p in lora.values())
+              metrics={'arm':arm,'corrected':corrected,'layers':layers,'trainable_params':sum(p.numel() for p in lora.values()),'lora_nonzero_grad_tensors':active,'head_grad_nonzero':head.weight.grad.abs().sum().item()>0,'hidden18_matches_hook17':eq17,'hidden19_matches_hook18':eq18,'hidden19_minus_hook17_max_abs':mismatch}
+              print('ARM='+json.dumps(metrics),flush=True)
+              h17.remove();h18.remove()
+              return metrics,hw,batch_order
+          a,ah,ao=make('last');b,bh,bo=make('mid')
+          c,ch,co=make('last',True);d,dh,do=make('mid',True)
+          out={'original_param_ratio':a['trainable_params']/b['trainable_params'],'original_head_equal':torch.equal(ah,bh),'original_batch_order_equal':ao==bo,'corrected_params_equal':c['trainable_params']==d['trainable_params'],'corrected_head_equal':torch.equal(ch,dh),'corrected_batch_order_equal':co==do,'corrected_both_nonzero_lora':min(c['lora_nonzero_grad_tensors'],d['lora_nonzero_grad_tensors'])>0,'corrected_both_nonzero_head':c['head_grad_nonzero'] and d['head_grad_nonzero'],'original_mid_off_by_one':b['hidden19_matches_hook18'] and b['hidden19_minus_hook17_max_abs']>0}
+          print('RESULT='+json.dumps(out),flush=True)
+          assert a['layers']==list(range(36)) and b['layers']==list(range(19))
+          assert out['corrected_params_equal'] and out['corrected_head_equal'] and out['corrected_batch_order_equal']
+          assert out['corrected_both_nonzero_lora'] and out['corrected_both_nonzero_head'] and out['original_mid_off_by_one']
+          print('DECISION: runtime interface correction required before costly paired training; no real performance claim.')
+          
+          PY
