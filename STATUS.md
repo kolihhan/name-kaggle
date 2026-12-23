@@ -11,6 +11,8 @@
 
 - **NTL67 execution receipt:** [workflow commit 00f98fa](https://github.com/kolihhan/name-kaggle/commit/00f98fa20a611fad8d484a60e746ace32df6e05c), [Actions 51281347966](https://github.com/kolihhan/name-kaggle/actions/runs/51281347966) in_progress at 15:58 MYT. No native or GPU launch; synthetic CPU only. Await actual result, do not confuse this with real model quality.
 
+- Delivery: substantive NTL66 result and NTL67 trigger accepted #dot-ntl Slack 1798012732.371289; do not resend this receipt.
+
 ## Previous · Dot V3 · NTL-20261223-1500 · 15:00 MYT
 
 - Task 6b1447d5cd4c8191bf4d4665da20036b; scheduled 15:00 MYT, scheduler start 2026-12-23T06:59:46.155941Z; input HEAD 2dea876e7b215bf801dfc0a72e1e3931c992eae5, STATUS d89d8cfcd2a54830ff4a263c260d688c6d1fc10e. Current AGENTS/CONTEXT/RULES/STATUS, branch index, public visibility, evaluation policy, research doctrine and shared lessons read. Both public Actions repositories queried whole-repo queued/in_progress/pending/waiting/requested; each of ten queries returned zero before launch. Fresh authenticated native census and quota will be rechecked fail-closed inside the one-shot workflow.
