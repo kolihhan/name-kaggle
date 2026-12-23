@@ -354,7 +354,20 @@ jobs:
                   print(tag+' '+json.dumps(obj,allow_nan=False),flush=True)
                   break
               if status in ('ERROR','FAILED','CANCELED','CANCELLED'):
-                  print('native_failed_stop_no_resave');raise SystemExit(1)
+                  print('native_failed_stop_no_resave',flush=True)
+                  r=ApiListKernelSessionOutputRequest()
+                  r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+                  try:
+                      with api.build_kaggle_client() as c:
+                          raw=c.kernels.kernels_api_client.list_kernel_session_output(r).log or ''
+                      # Keep private raw output local; publish only allowlisted diagnostics.
+                      Path('native_failure_private.log').write_text(raw)
+                      for marker in ('nonfinite_gradient_persistent','nonfinite_loss','missing_gradient','zero_grad','OutOfMemoryError','tokenizer_config_sha256','shard_sha','model_arch','target_support','complete_pair_not_feasible'):
+                          if marker in raw:print('NTL71_FAILURE_MARKER '+marker,flush=True)
+                      print('NTL71_FAILURE_LOG_BYTES '+str(len(raw.encode())),flush=True)
+                  except Exception as exc:
+                      print('NTL71_FAILURE_READBACK '+type(exc).__name__,flush=True)
+                  raise SystemExit(1)
           else:raise SystemExit('readback time budget reached')
           q=api.quota_view().gpu_quota
           print('post_remaining_min=',round((q.total_time_allowed-q.time_used).total_seconds()/60,3))
