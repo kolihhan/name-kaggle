@@ -1,0 +1,146 @@
+# Read-only after NTL76 accepted then requested v1 status 403; catalog identity first.
+name: NTL76 owned catalog reconciliation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl76-owned-catalog-readback.yml']
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Both repositories guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = name-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Install pinned trusted SDK
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare exact read-only reconciliation
+        run: |
+          set -eu
+          umask 077
+          cat > readback.py <<'PY'
+          import csv,io,json,math,re,subprocess
+          from datetime import datetime,timezone,timedelta
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          
+          requested='kolihhan/ntl76-twostage-fold0-lora-20261224'
+          title='NTL76 Two-Stage Fold0 LoRA 20261224'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=30)
+              assert r.returncode==0,'trusted CLI read failed'
+              return r.stdout
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[':continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError:continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1:break
+          else:raise RuntimeError('quota reset unknown')
+          now=datetime.now(timezone.utc);reset=datetime.fromisoformat(g[0]['refreshAt'])
+          remain=(q.total_time_allowed-q.time_used).total_seconds()/60
+          assert reset>now and remain>=0
+          print('budget='+json.dumps(dict(remaining_min=remain,reserved_min=q.time_reserved.total_seconds()/60,reset=reset.isoformat(),day_share_min=remain/max(1,math.ceil((reset-now).total_seconds()/86400)),paid_scaling=False)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='60037620'];assert len(known)==1
+          assert re.fullmatch(r'0(?:\.\d+)?|1(?:\.0+)?',str(known[0].get('publicScore')))
+          print('official_60037620='+str(known[0]['status']).rsplit('.',1)[-1]+' public='+str(known[0]['publicScore']),flush=True)
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          ids=[]
+          for row in ledger:
+              t=datetime.fromisoformat(row['date'].replace('Z','+00:00'));t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:
+                  assert str(row['ref']).isdigit();ids.append(row['ref'])
+          print('myt_day_receipts='+json.dumps(ids),flush=True)
+          def canon(d,e):
+              ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref:ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+              return ref
+          matches={};page=None;seen=set();count=0
+          for _ in range(12):
+              batch=api.kernels_list_with_response(mine=True,competition='name-that-llm',page_token=page,page_size=50)
+              assert batch is not None
+              for e in batch.kernels or []:
+                  d=json.loads(e.to_json());ref=canon(d,e);count+=1
+                  name=str(d.get('title') or getattr(e,'title','') or '').strip()
+                  if name.casefold()==title.casefold() or ref==requested:
+                      assert name.casefold()==title.casefold(),'slug/title conflict'
+                      matches[ref]=d
+              page=batch.next_page_token
+              if not page:break
+              assert page not in seen;seen.add(page)
+          else:raise RuntimeError('catalog not exhausted')
+          print('owned_ntl_count='+str(count)+' exact_title_matches='+str(len(matches)),flush=True)
+          assert len(matches)==1,'cannot resolve accepted title; stop no guessed status'
+          ref,d=next(iter(matches.items()))
+          def posint(v):
+              return int(v) if str(v).isdigit() and int(v)>0 else None
+          kid=next((x for x in (posint(d.get(k)) for k in ('kernelId','id')) if x is not None),None)
+          vers={x for x in (posint(d.get(k)) for k in ('versionNumber','currentVersionNumber','latestVersionNumber','version')) if x is not None}
+          assert len(vers)<=1,'conflicting catalog versions'
+          ver=next(iter(vers),None)
+          print('catalog_identity='+json.dumps(dict(ref=ref,kernel_id=kid,version=ver,title_match=True,requested_ref_equal=ref==requested)),flush=True)
+          # Fresh server-catalog canonical identity; unversioned status query only, not replaying denied requested v1.
+          r=ApiGetKernelSessionStatusRequest();r.user_name,r.kernel_slug=ref.split('/')
+          with api.build_kaggle_client() as c:
+              try:st=c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
+              except Exception as e:
+                  print('catalog_status_failed='+type(e).__name__+' http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);raise SystemExit(2)
+          assert st in {'QUEUED','RUNNING','PENDING','INITIALIZING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED'}
+          print('catalog_latest_native='+st,flush=True)
+          if st in {'QUEUED','RUNNING','PENDING','INITIALIZING'}:
+              print('WAIT no native write',flush=True);raise SystemExit(0)
+          # Exact version only if catalog supplies v1; otherwise report latest output as version-unverified.
+          if ver not in (None,1):
+              print('version_mismatch_no_original_read',flush=True);raise SystemExit(2)
+          o=ApiListKernelSessionOutputRequest();o.user_name,o.kernel_slug=ref.split('/')
+          if ver==1:o.version_label='v1'
+          with api.build_kaggle_client() as c:
+              try:raw=c.kernels.kernels_api_client.list_kernel_session_output(o).log or ''
+              except Exception as e:
+                  print('original_output_read_failed='+type(e).__name__+' http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);raise SystemExit(2)
+          try:events=json.loads(raw)
+          except ValueError:events=None
+          if isinstance(events,list):raw=''.join(str(e.get('data','')) for e in events if isinstance(e,dict) and e.get('stream_name') in ('stdout','stderr'))
+          allowed={'arm','lora_modules','trainable','s1_rows','s2_tr','va','sec_per_step','peak_gb','completed','updates','skips','train_loss','elapsed_s','ba','nll','top3','cov','max_share','epoch','best_ep','passes_055'}
+          tags={'NTL76_START','NTL76_SPEED','NTL76_STAGE1','NTL76_STAGE2','NTL76_ARM_DONE','NTL76_ERROR'}
+          rows=0
+          for ln in raw.splitlines():
+              tag,sep,data=ln.partition(' ')
+              if tag not in tags or not sep:continue
+              try:obj=json.loads(data)
+              except ValueError:continue
+              if not isinstance(obj,dict) or obj.get('arm') not in (18,36):continue
+              clean={k:v for k,v in obj.items() if k in allowed and isinstance(v,(int,float,bool)) and math.isfinite(v)}
+              if tag=='NTL76_ERROR':
+                  et=obj.get('type');clean['type']=et if isinstance(et,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,59}',et) else 'UNKNOWN'
+              print(tag+' '+json.dumps(clean,allow_nan=False),flush=True);rows+=1
+              assert rows<=50,'unexpected output volume'
+          print('safe_rows='+str(rows)+' exact_version_verified='+str(ver==1).lower(),flush=True)
+          PY
+          python -m py_compile readback.py
+      - name: Resolve catalog then report quota and safe aggregate
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u readback.py
