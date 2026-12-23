@@ -1,0 +1,245 @@
+# Exact accepted NTL69 CPU metadata probe 154348561 v1 and owner GPU matched depth 154350193 v1.
+# No native write, no GPU allocation, no raw log output, no reruns.
+name: NTL69 exact accepted receipts readback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl69-accepted-receipts-readback.yml']
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned trusted Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare read-only checker
+        run: |
+          set -eu
+          umask 077
+          cat > readback.py <<'PY'
+          import csv,io,json,math,re,subprocess
+          from datetime import datetime,timezone,timedelta
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          def cli(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert p.returncode==0,'trusted CLI read failed'
+              return p.stdout
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          raw=cli('quota','--format','json')
+          for i,ch in enumerate(raw):
+              if ch!='[':continue
+              try:resources=json.JSONDecoder().raw_decode(raw[i:])[0]
+              except ValueError:continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1:break
+          else:raise RuntimeError('unknown quota')
+          now=datetime.now(timezone.utc);reset=datetime.fromisoformat(g[0]['refreshAt'])
+          remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          assert reset>now and math.isfinite(remaining) and remaining>=0
+          print('budget='+json.dumps(dict(remaining_min=remaining,reserved_min=q.time_reserved.total_seconds()/60,day_share_min=remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),reset=reset.isoformat(),paid_scaling=False)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          row,=[r for r in ledger if r.get('ref')=='60037620']
+          score=float(row['publicScore']);assert math.isfinite(score) and 0<=score<=1 and str(row['status']).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(score),flush=True)
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          receipts=[]
+          for r in ledger:
+              t=datetime.fromisoformat(r['date'].replace('Z','+00:00'));t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(r['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:receipts.append(r['ref'])
+          print('myt_day_receipts='+json.dumps(receipts),flush=True)
+          # Current round, use owned catalog for changed response, never guessed slug.
+          """Resolve an accepted private kernel for readback. Pure, no API or writes.
+          
+          Use the actual save receipt with a fully paginated mine=True catalog. A title
+          match is a *read candidate* only. Verify native version and original output
+          signature separately. Never reinterpret missing evidence as permission to save.
+          """
+          from dataclasses import dataclass
+          import re
+          
+          
+          @dataclass(frozen=True)
+          class ReadTarget:
+              ref: str
+              version: str
+              evidence: str
+          
+          
+          def _canonical(value, owner):
+              value = re.sub(r"^(?:https://(?:www\.)?kaggle\.com)?/?code/", "",
+                             value.strip().lower()).strip("/")
+              if not re.fullmatch(re.escape(owner) + r"/[a-z0-9][a-z0-9_-]*", value):
+                  raise ValueError("unexpected owner or ref")
+              return value
+          
+          
+          def resolve_read_target(*, owner, receipt, title, catalog, denied=()):
+              """Catalog rows must have normalized ref/title and optional kernelId.
+          
+              'ref' in receipt must come from the server response. A requested slug
+              is deliberately not an input. A slug-only save reply still needs lookup.
+              """
+              kid = receipt.get('kernelId')
+              version = receipt.get('versionNumber')
+              if type(kid) is not int or kid < 1 or type(version) is not int or version < 1:
+                  raise ValueError("incomplete receipt")
+              if not title.strip() or not re.fullmatch(r'[a-z0-9_-]+', owner):
+                  raise ValueError("bad title or owner")
+              actual = receipt.get('ref') or ''
+              by_response = _canonical(actual, owner) if '/' in actual else None
+              by_id, by_title, conflicting = set(), set(), set()
+              for row in catalog:
+                  ref = _canonical(row["ref"], owner)
+                  ident = row.get("kernelId")
+                  if ident is not None:
+                      if str(ident) == str(kid):
+                          by_id.add(ref)
+                      else:
+                          conflicting.add(ref)
+                  if row.get('title') == title:
+                      by_title.add(ref)
+              if len(by_id)>1 or (by_response and by_id and by_response not in by_id):
+                  raise ValueError("conflicting identity")
+              if by_response:
+                  ref, proof = by_response, 'save_ref'
+              elif by_id:
+                  ref, proof = next(iter(by_id)), 'kernel_id'
+              elif len(by_title)==1:
+                  ref, proof = next(iter(by_title)), 'title_only_verify_signature'
+              else:
+                  raise ValueError("no unique owned read target")
+              if ref in conflicting or ref in {_canonical(d, owner) for d in denied}:
+                  raise ValueError("conflicting or already denied address")
+              return ReadTarget(ref, f'v{version}', proof)
+          
+          def catalog(title):
+              rows=[]; page=None; seen=set()
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,search=title,page_token=page,page_size=50)
+                  assert rs is not None
+                  for obj in rs.kernels or []:
+                      d=json.loads(obj.to_json())
+                      ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+                      if not ref:ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      ref=_canonical(ref,'kolihhan')
+                      rows.append(dict(ref=ref,title=str(d.get('title') or getattr(obj,'title','')),kernelId=d.get('kernelId')))
+                  page=rs.next_page_token
+                  if not page:return rows
+                  assert page not in seen;seen.add(page)
+              raise RuntimeError('catalog incomplete')
+          def read(target,kid):
+              def req(cls):
+                  r=cls();r.user_name,r.kernel_slug,r.version_label=*target.ref.split('/'),target.version;return r
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  try:state=svc.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).status.name
+                  except Exception as e:
+                      print('exact_status_read_failed id='+str(kid)+' http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);return None,None
+                  assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED'}
+                  print('native_'+str(kid)+'_v1='+state+' identity='+target.evidence,flush=True)
+                  if state in {'QUEUED','RUNNING','PENDING','INITIALIZING'}:return state,None
+                  try:return state,svc.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).log or ''
+                  except Exception as e:
+                      print('exact_output_read_failed id='+str(kid)+' http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);return state,None
+          cpu_title='NTL69 Model Config Probe 20261223'
+          gpu_title='NTL69 Matched Depth LoRA 20261223'
+          targets=[]
+          try:
+              cpu=resolve_read_target(owner='kolihhan',receipt={'kernelId':154348561,'versionNumber':1},title=cpu_title,catalog=catalog(cpu_title))
+              print('cpu_ref='+cpu.ref+' identity='+cpu.evidence,flush=True)
+              targets.append((154348561,cpu))
+          except Exception as e:print('cpu_identity_unresolved '+type(e).__name__,flush=True)
+          # GPU exact ref accepted and polled by original Actions.
+          targets.append((154350193,ReadTarget('kolihhan/ntl69-matched-depth-lora-20261223','v1','save_ref_original_receipt')))
+          # Classify only explicit terminal exceptions, never traceback source text.
+          guards=set('gpu_count train_sha unique_model_mount base_only shard_sha config_tokenizer_blob train_shape fold_overlap split_digest label_coverage fold_support model_arch target_support nonfinite_loss nonfinite_or_missing_gradient missing_gradient nonfinite_gradient_persistent zero_grad optimizer_skip exposure_mismatch invalid_predictions paired_contract bootstrap_support'.split())
+          kinds=set('RuntimeError ValueError TypeError AssertionError FileNotFoundError ModuleNotFoundError ImportError OutOfMemoryError CUDAOutOfMemoryError IndexError AttributeError KeyError OSError MemoryError TimeoutError BudgetStop'.split())
+          def clean(s):
+              return re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',str(s))
+          def classify(raw):
+              try: ev=json.loads(raw)
+              except (ValueError,TypeError): ev=None
+              texts=[]; structured=[]
+              def walk(e):
+                  if isinstance(e,list):
+                      for x in e:walk(x)
+                  elif isinstance(e,dict):
+                      if isinstance(e.get('ename'),str) and isinstance(e.get('evalue'),str):
+                          structured.append((e['ename'],e['evalue']))
+                      for k in ('data','text','traceback','log','output','outputs','content'):
+                          if k in e:walk(e[k])
+                  elif isinstance(e,str):texts.append(clean(e))
+              if ev is None:texts=[clean(raw)]
+              else:walk(ev)
+              plain='\n'.join(texts)
+              # Exact exception line, not "raise RuntimeError(...)" or arbitrary traceback.
+              matches=structured[:]
+              for line in plain.splitlines():
+                  m=re.fullmatch(r'\s*(?:(?:torch\.cuda\.)?)([A-Za-z]+Error|BudgetStop):\s*(.*?)\s*',line)
+                  if m:matches.append(m.groups())
+              def safe(e):
+                  name,val=e; name=name.rsplit('.',1)[-1]
+                  if name not in kinds:return 'OTHER'
+                  val=clean(val).strip()
+                  if name=='RuntimeError' and val in guards:return 'RuntimeError:'+val
+                  if name in ('OutOfMemoryError','CUDAOutOfMemoryError') or val.startswith('CUDA out of memory'):return 'CUDA_OOM'
+                  return name
+              terminal=safe(matches[-1]) if matches else 'UNKNOWN'
+              candidates=[int(x) for x in re.findall(r'(?:Cell In\[\d+\], line |File "[^"\n]*/(?:paired\.py|__notebook__\.py)", line )(\d+)',plain)]
+              stages={}
+              for prefix in ('NTL69_INPUT','NTL69_RUNTIME','NTL69_EPOCH','NTL69_RESULT'):
+                  stages[prefix]=bool(re.search(r'(?m)^\s*'+prefix+r'\s+\{',plain))
+              return terminal,candidates[-20:],stages,len(matches)
+          assert classify("  raise RuntimeError('train_sha')\nRuntimeError: nonfinite_loss")[0]=='RuntimeError:nonfinite_loss'
+          assert classify(json.dumps([{'ename':'RuntimeError','evalue':'config_tokenizer_blob','traceback':['Cell In[1], line 15','raise RuntimeError(m)']}]))[:2]==('RuntimeError:config_tokenizer_blob',[15])
+          assert classify("verify(x,'digest'); raise RuntimeError('nonfinite_loss')")[0]=='UNKNOWN'
+          assert classify("RuntimeError: private text")[0]=='RuntimeError'
+          for kid,target in targets:
+              state,raw=read(target,kid)
+              if raw is None:continue
+              terminal,lines,stages,n=classify(raw)
+              print('readback_id='+str(kid)+' terminal='+terminal+' lines='+json.dumps(lines)+' stages='+json.dumps(stages)+' exception_candidates='+str(n),flush=True)
+              if kid==154348561 and state in ('COMPLETE','COMPLETED'):
+                  try:events=json.loads(raw)
+                  except ValueError:events=None
+                  if isinstance(events,list):raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+                  tag='NTL69_MANIFEST '
+                  try:
+                      obj,=[json.loads(x[len(tag):]) for x in raw.splitlines() if x.startswith(tag)]
+                      assert set(obj)=={'config.json','tokenizer.json','tokenizer_config.json','vocab.json','merges.txt','model.safetensors.index.json'}
+                      for rec in obj.values():
+                          assert set(rec)=={'raw_match','semantic_match','raw_sha256','bytes'}
+                          assert type(rec['raw_match']) is bool and type(rec['semantic_match']) is bool
+                          assert re.fullmatch('[0-9a-f]{64}',rec['raw_sha256']) and type(rec['bytes']) is int and 0<rec['bytes']<20000000
+                      print('public_manifest_154348561='+json.dumps(obj,allow_nan=False),flush=True)
+                  except (ValueError,TypeError,KeyError,AssertionError):print('public_manifest_unverified',flush=True)
+              elif kid==154350193 and state in ('COMPLETE','COMPLETED'):
+                  print('gpu_unexpected_complete_requires_numeric_evidence',flush=True)
+          PY
+          python -m py_compile readback.py
+      - name: Exact terminal readback and free quota
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u readback.py
