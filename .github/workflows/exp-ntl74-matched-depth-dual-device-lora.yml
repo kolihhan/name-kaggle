@@ -1,0 +1,286 @@
+# NTL74: same NTL73 matched-depth scientific contract, one native run, independently seeded arm per physical T4.
+# No reduction in exposure, no competing notebook, no cap expansion. Both workers abort on any budget/failure.
+name: NTL74 matched depth plain LoRA GPU
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl74-matched-depth-dual-device-lora.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = name-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Prepare and syntax-check paired native script without credentials
+        run: |
+          set -eu
+          cat > paired.py <<'PY'
+          WORKER_SOURCE="import gc,hashlib,json,math,time,os,sys\nfrom pathlib import Path\nimport numpy as np\nimport pandas as pd\nimport torch\nfrom torch import nn\nfrom sklearn.model_selection import GroupKFold\nfrom sklearn.metrics import balanced_accuracy_score,log_loss\nfrom transformers import AutoModel,AutoTokenizer,get_cosine_schedule_with_warmup\nclass PlainLoRA(nn.Module):\n    def __init__(self,base):\n        super().__init__()\n        assert type(base) is nn.Linear and type(base.weight) is nn.Parameter and base.weight.dtype in (torch.float32,torch.float16,torch.bfloat16) and not base.weight.is_quantized\n        assert all(not c.__module__.startswith('torchao') for c in type(base.weight).__mro__)\n        self.base=base;self.base.requires_grad_(False)\n        self.A=nn.Linear(base.in_features,16,bias=False,device=base.weight.device,dtype=torch.float32)\n        self.B=nn.Linear(16,base.out_features,bias=False,device=base.weight.device,dtype=torch.float32)\n        nn.init.kaiming_uniform_(self.A.weight,a=math.sqrt(5));nn.init.zeros_(self.B.weight)\n        self.drop=nn.Dropout(.05)\n    def forward(self,x):\n        y=self.base(x)\n        return (y+self.B(self.A(self.drop(x.float()))).mul(2).to(y.dtype))\nSTART=float(os.environ['NTL74_START'])\nLIMIT=76*60\nROOT=Path('/kaggle/input')\nTRAIN='40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707'\nSPLIT='bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'\nSHARDS=['4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241','f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826','c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965']\nBLOBS={'config.json':'df6b6d9d0d1ce7d1456641adb64a5aefe1c4c9bc','tokenizer.json':'443909a61d429dff23010e5bddd28ff530edda00','vocab.json':'4783fe10ac3adce15ac8f358ef5462739852c569','merges.txt':'31349551d90c7606f325fe0f11bbb8bd5fa0d7c7','model.safetensors.index.json':'4747b0297d3109f14db49886972e3369c9a00b2a'}\nTOK_CFG_SHA256='5a7303fcb1a27ede63134a2cbd61d5282c247ca6d769ce4746d4ffa124aedd63'\ndef verify(x,m):\n    if not x: raise RuntimeError(m)\ndef sha256(path):\n    with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()\ndef gitblob(path):\n    b=path.read_bytes();return hashlib.sha1(f'blob {len(b)}\\0'.encode()+b).hexdigest()\nclass BudgetStop(RuntimeError):pass\ndef guard():\n    if time.monotonic()-START>LIMIT:raise BudgetStop('hard_wall')\ndef gpu_probe():\n    # Neutral GPU forward/backward using same precision & adapter, no official data.\n    from transformers import Qwen3Config\n    torch.manual_seed(42);torch.cuda.manual_seed_all(42)\n    cfg=Qwen3Config(vocab_size=128,hidden_size=32,intermediate_size=64,num_hidden_layers=36,num_attention_heads=4,num_key_value_heads=2,head_dim=8,max_position_embeddings=64,use_cache=False)\n    base=AutoModel.from_config(cfg,trust_remote_code=False).cuda().half()\n    base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False});base.requires_grad_(False)\n    ns=[n for n,m in base.named_modules() if type(m) is nn.Linear and n.startswith('layers.') and int(n.split('.')[1])<18 and n.split('.')[-1] in {'q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'}]\n    verify(len(ns)==126,'gpu_probe_support')\n    for name in ns:\n        parent,leaf=name.rsplit('.',1);p=base.get_submodule(parent);setattr(p,leaf,PlainLoRA(getattr(p,leaf)))\n    base.enable_input_require_grads()\n    x=torch.tensor([[2,4,8,16,32],[3,9,27,81,1]],device='cuda');mask=torch.ones_like(x);y=torch.tensor([0,1],device='cuda')\n    params=[p for p in base.parameters() if p.requires_grad];verify(len(params)==252,'gpu_probe_support')\n    head=nn.Linear(32,18).cuda();opt=torch.optim.AdamW([*params,*head.parameters()],lr=.001)\n    scaler=torch.amp.GradScaler('cuda',init_scale=128.)\n    base.train()\n    ok=0\n    for depth in (-1,18):\n        opt.zero_grad(set_to_none=True)\n        with torch.autocast('cuda',dtype=torch.float16):\n            z=base(input_ids=x,attention_mask=mask,output_hidden_states=True,use_cache=False).hidden_states[depth]\n        loss=nn.functional.cross_entropy(head(z.float().mean(1)),y)\n        verify(bool(torch.isfinite(loss)),'gpu_probe_nonfinite')\n        scaler.scale(loss).backward();scaler.unscale_(opt)\n        verify(all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in [*params,*head.parameters()]),'gpu_probe_nonfinite')\n        verify(any(bool((p.grad!=0).any()) for p in params),'gpu_probe_zero')\n        scaler.step(opt);scaler.update();ok+=1\n    print('NTL74_GPU_PROBE '+json.dumps(dict(steps=ok,targets=len(ns))),flush=True)\n    del base,params,head,opt,scaler\n    gc.collect();torch.cuda.empty_cache()\ndef main():\n    verify(torch.cuda.is_available() and torch.cuda.device_count()==1,'gpu_count')\n    gpu_probe()\n    train,=[p for p in [ROOT/'competitions/name-that-llm/train.csv',ROOT/'name-that-llm/train.csv'] if p.is_file()]\n    verify(sha256(train)==TRAIN,'train_sha')\n    roots=[p for p in ROOT.rglob('model-00001-of-00003.safetensors') if p.is_file()]\n    verify(len(roots)==1,'unique_model_mount');root=roots[0].parent\n    verify(len(list(root.glob('*.safetensors')))==3 and not list(root.glob('adapter*')),'base_only')\n    for i,v in enumerate(SHARDS,1):verify(sha256(root/f'model-{i:05d}-of-00003.safetensors')==v,'shard_sha')\n    for name,v in BLOBS.items():verify(gitblob(root/name)==v,'config_tokenizer_blob')\n    verify(sha256(root/'tokenizer_config.json')==TOK_CFG_SHA256,'tokenizer_config_sha256')\n    d=pd.read_csv(train).sort_values('id').reset_index(drop=True)\n    verify(len(d)==2699 and d.id.is_unique and not d[['id','model','prompt_id','text']].isna().any().any(),'train_shape')\n    f=np.full(len(d),-1)\n    for i,(tr,va) in enumerate(GroupKFold(5).split(d,d.model,d.prompt_id)):\n        verify(set(d.prompt_id.iloc[tr]).isdisjoint(d.prompt_id.iloc[va]),'fold_overlap')\n        f[va]=i\n    rows='\\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r,i in zip(d.itertuples(),f))\n    verify(hashlib.sha256(rows.encode()).hexdigest()==SPLIT,'split_digest')\n    labels,y=np.unique(d.model.to_numpy(dtype=str),return_inverse=True)\n    verify(len(labels)==18,'label_coverage')\n    tr=np.flatnonzero(f!=0);va=np.flatnonzero(f==0);verify(len(np.unique(y[va]))==18 and len(np.unique(y[tr]))==18,'fold_support')\n    tok=AutoTokenizer.from_pretrained(root,local_files_only=True,trust_remote_code=False)\n    tok.padding_side='right'\n    if tok.pad_token_id is None:tok.pad_token=tok.eos_token\n    texts=d.text.astype(str).tolist();tokens=tok(texts,truncation=True,max_length=512,padding=False,add_special_tokens=True)['input_ids']\n    # Explicitly shared shuffled order, no prompt/ID feature. Dynamic padding.\n    rng=np.random.default_rng(42)\n    orders=[rng.permutation(tr) for _ in range(2)]\n    batches=[list(np.array_split(order,math.ceil(len(order)/2))) for order in orders]\n    eval_batches=list(np.array_split(va,math.ceil(len(va)/2)))\n    padded=sum(len(i)*max(len(tokens[int(x)]) for x in i) for bs in batches for i in bs)\n    n_batches=sum(map(len,batches));n_steps=sum(math.ceil(len(bs)/8) for bs in batches)\n    print('NTL74_INPUT '+json.dumps(dict(train_n=len(tr),val_n=len(va),epoch=2,steps=n_steps,padded_tokens=padded,device_count=torch.cuda.device_count())),flush=True)\n    def make_batch(ids):\n        b=tok.pad({'input_ids':[tokens[int(i)] for i in ids]},padding=True,return_tensors='pt')\n        return b['input_ids'].cuda(),b['attention_mask'].cuda(),torch.tensor(y[ids],dtype=torch.long,device='cuda')\n    def arm(depth):\n        guard();started=time.monotonic();torch.manual_seed(42);torch.cuda.manual_seed_all(42)\n        base=AutoModel.from_pretrained(root,local_files_only=True,trust_remote_code=False,use_safetensors=True,torch_dtype=torch.float16,device_map={'':0})\n        verify(base.config.model_type=='qwen3' and len(base.layers)==36,'model_arch')\n        names=[n for n,m in base.named_modules() if type(m) is nn.Linear and n.startswith('layers.') and int(n.split('.')[1])<18 and n.split('.')[-1] in {'q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'}]\n        verify(len(names)==126,'target_support')\n        base.config.use_cache=False\n        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})\n        base.requires_grad_(False)\n        torch.manual_seed(701);torch.cuda.manual_seed_all(701)\n        for name in names:\n            parent,leaf=name.rsplit('.',1);p=base.get_submodule(parent);setattr(p,leaf,PlainLoRA(getattr(p,leaf)))\n        model=base\n        verify(sum(p.requires_grad for p in model.parameters())==252,'plain_adapter_support')\n        model.enable_input_require_grads()\n        # FP16 base, trainable adapters FP32, head init independent from adapter RNG.\n        for p in model.parameters():\n            if p.requires_grad:p.data=p.data.float()\n        torch.manual_seed(9217)\n        head=nn.Linear(base.config.hidden_size,18).cuda()\n        h=hashlib.sha256(head.weight.detach().cpu().numpy().tobytes()+head.bias.detach().cpu().numpy().tobytes()).hexdigest()\n        params=[p for p in model.parameters() if p.requires_grad]\n        count=sum(p.numel() for p in params)\n        opt=torch.optim.AdamW([{'params':params,'lr':1e-4},{'params':head.parameters(),'lr':5e-4}],weight_decay=.01)\n        sched=get_cosine_schedule_with_warmup(opt,int(.08*n_steps),n_steps)\n        scaler=torch.amp.GradScaler('cuda',init_scale=128.)\n        torch.manual_seed(734);torch.cuda.manual_seed_all(734)\n        def forward(ids,mask):\n            with torch.autocast('cuda',dtype=torch.float16):\n                o=model(input_ids=ids,attention_mask=mask,output_hidden_states=True,use_cache=False)\n                hs=o.hidden_states[depth]\n            w=mask[...,None].float()\n            return head((hs.float()*w).sum(1)/w.sum(1).clamp_min(1.0))\n        model.train();head.train();opt.zero_grad(set_to_none=True);torch.cuda.reset_peak_memory_stats()\n        n=0;updates=0;losses=[];step_times=[];seen=0;skips=0;consec_skips=0\n        for epoch,bs in enumerate(batches):\n            for start in range(0,len(bs),8):\n                guard();group=bs[start:start+8];group_n=sum(map(len,group));t=time.monotonic();loss_total=0.\n                for ids in group:\n                    x,mask,yy=make_batch(ids)\n                    logits=forward(x,mask)\n                    loss=nn.functional.cross_entropy(logits,yy,reduction='sum')/group_n\n                    verify(bool(torch.isfinite(loss)),'nonfinite_loss')\n                    scaler.scale(loss).backward();loss_total+=float(loss.detach());seen+=len(ids);n+=1\n                scaler.unscale_(opt)\n                verify(all(p.grad is not None for p in [*params,*head.parameters()]),'missing_gradient')\n                finite=all(bool(torch.isfinite(p.grad).all()) for p in [*params,*head.parameters()])\n                verify(finite,'nonfinite_gradient_strict')\n                consec_skips=0\n                if updates==0:verify(any(bool((p.grad!=0).any()) for p in params) and bool((head.weight.grad!=0).any()),'zero_grad')\n                torch.nn.utils.clip_grad_norm_([*params,*head.parameters()],1.,error_if_nonfinite=False)\n                scaler.step(opt);scaler.update()\n                sched.step();opt.zero_grad(set_to_none=True);torch.cuda.synchronize();updates+=1\n                step_times.append(time.monotonic()-t);losses.append(loss_total)\n                if (updates+skips)==3:\n                    # Conservative timing: 20% margin; full two-epoch exposure and validation for both arms.\n                    proj=1.2*float(np.mean(step_times[1:]))*n_steps+2*len(eval_batches)+60\n                    remaining=LIMIT-(time.monotonic()-START)\n                    need=proj\n                    print('NTL74_RUNTIME '+json.dumps(dict(depth=depth,seconds_per_update=float(np.mean(step_times[1:])),estimated_pair_remaining_seconds=need,remaining_seconds=remaining,peak_gb=torch.cuda.max_memory_allocated()/2**30,skips=skips,scale=float(scaler.get_scale()))),flush=True)\n                    if need>remaining:raise BudgetStop('complete_pair_not_feasible')\n            print('NTL74_EPOCH '+json.dumps(dict(depth=depth,epoch=epoch+1,updates=updates,skips=skips,scale=float(scaler.get_scale()),loss=float(np.mean(losses)))),flush=True)\n        verify(updates==n_steps and skips==0 and seen==2*len(tr),'exposure_mismatch')\n        model.eval();head.eval();all_logits=[]\n        with torch.no_grad():\n            for ids in eval_batches:\n                guard();x,m,yy=make_batch(ids)\n                z=forward(x,m)\n                all_logits.append(z.float().cpu().numpy())\n        z=np.concatenate(all_logits);verify(z.shape==(len(va),18) and np.isfinite(z).all(),'invalid_predictions')\n        p=torch.softmax(torch.from_numpy(z),1).numpy()\n        pred=p.argmax(1);metric=dict(ba=float(balanced_accuracy_score(y[va],pred)),nll=float(log_loss(y[va],p,labels=np.arange(18))),top3=float(np.mean(np.any(np.argsort(-p,axis=1)[:,:3]==y[va,None],axis=1))),coverage=len(np.unique(pred)),max_share=float(np.bincount(pred,minlength=18).max()/len(pred)),trainable=count,updates=updates,skips=skips,train_rows=seen,seconds=round(time.monotonic()-started,3),peak_gb=round(torch.cuda.max_memory_allocated()/2**30,3))\n        del model,base,head,opt,sched,scaler,params\n        gc.collect();torch.cuda.empty_cache()\n        return p,metric,h\n    depth=int(sys.argv[1]);verify(depth in (-1,18),'invalid_depth')\n    p,metric,h=arm(depth)\n    np.savez_compressed(sys.argv[2],p=p,metric=json.dumps(metric),head_hash=h,ids=d.id.to_numpy(dtype=str)[va],truth=y[va],groups=d.prompt_id.to_numpy()[va].astype(str))\ntry:main()\nexcept BudgetStop as e:\n    print('NTL74_WORKER_STOP '+str(e),flush=True)\n    raise SystemExit(3)\n"
+          import os,sys,time,subprocess,tempfile,json,math
+          from pathlib import Path
+          import numpy as np
+          import torch
+          START=time.monotonic()
+          LIMIT=76*60
+          def verify(x,m):
+              if not x:raise RuntimeError(m)
+          class BudgetStop(RuntimeError):pass
+          def main():
+              verify(torch.cuda.is_available() and torch.cuda.device_count()==2,'dual_device_required')
+              props=[torch.cuda.get_device_properties(i) for i in range(2)]
+              verify(props[0].name==props[1].name and props[0].total_memory==props[1].total_memory,'gpu_mismatch')
+              # Isolated processes avoid cross-arm RNG and optimizer interference.
+              with tempfile.TemporaryDirectory() as td:
+                  path=Path(td)
+                  script=path/'worker.py'
+                  script.write_text(WORKER_SOURCE)
+                  ps=[]
+                  try:
+                      for gpu,depth in enumerate((-1,18)):
+                          e=os.environ.copy();e['CUDA_VISIBLE_DEVICES']=str(gpu);e['NTL74_START']=str(START)
+                          ps.append(subprocess.Popen([sys.executable,'-u',str(script),str(depth),str(path/f'{gpu}.npz')],env=e))
+                      while True:
+                          rc=[p.poll() for p in ps]
+                          if any(r==3 for r in rc):raise BudgetStop('complete_pair_not_feasible')
+                          verify(all(r in (None,0) for r in rc),'isolated_worker_failed')
+                          if all(r==0 for r in rc):break
+                          if time.monotonic()-START>LIMIT:raise BudgetStop('hard_wall')
+                          time.sleep(2)
+                      with np.load(path/'0.npz',allow_pickle=False) as x,np.load(path/'1.npz',allow_pickle=False) as z:
+                          ids=x['ids'];truth=x['truth'];prompt_groups=x['groups']
+                          verify(all(np.array_equal(x[k],z[k]) for k in ('ids','truth','groups')),'worker_alignment')
+                          a,b=x['p'],z['p'];ma,mb=json.loads(str(x['metric'])),json.loads(str(z['metric']));ha,hb=str(x['head_hash']),str(z['head_hash'])
+                  finally:
+                      for p in ps:
+                          if p.poll() is None:p.terminate()
+                      for p in ps:
+                          try:p.wait(timeout=10)
+                          except subprocess.TimeoutExpired:p.kill();p.wait()
+              verify(ha==hb and ma['trainable']==mb['trainable'] and ma['updates']==mb['updates'] and ma['skips']==mb['skips']==0 and ma['train_rows']==mb['train_rows'],'paired_contract')
+              old=a.argmax(1)==truth;new=b.argmax(1)==truth
+              groups,gi=np.unique(prompt_groups,return_inverse=True)
+              counts=np.zeros((len(groups),18));diff=np.zeros_like(counts)
+              np.add.at(counts,(gi,truth),1);np.add.at(diff,(gi,truth),new.astype(int)-old.astype(int))
+              weights=np.random.default_rng(20261223).multinomial(len(groups),np.ones(len(groups))/len(groups),4000)
+              den=weights@counts;ok=(den>0).all(1);verify(ok.sum()>=3800,'bootstrap_support')
+              ci=np.quantile(((weights[ok]@diff)/den[ok]).mean(1),[.025,.975]).tolist()
+              winner=mb if mb['ba']>ma['ba'] else ma
+              delta=mb['ba']-ma['ba']
+              report=dict(status='complete',control=ma,candidate=mb,delta_ba=delta,ci95=ci,rescues=int((new&~old).sum()),regressions=int((old&~new).sum()),elapsed_sec=round(time.monotonic()-START,3),device_count=torch.cuda.device_count(),
+                passes=bool(winner['ba']>.45 and winner['coverage']>=12 and winner['max_share']<=.40 and abs(delta)>=.03 and (ci[0]>0 or ci[1]<0) and 5*(time.monotonic()-START)*2/60<PAIR_TOTAL_BUDGET))
+              # Private-only paired predictions; never forwarded to GitHub.
+              np.savez_compressed('/kaggle/working/ntl74_fold0_private.npz',id=ids,truth=truth,control=a,candidate=b)
+              print('NTL74_RESULT '+json.dumps(report,allow_nan=False),flush=True)
+          try:main()
+          except BudgetStop as e:print('NTL74_RESULT '+json.dumps(dict(status='budget_stop',reason=str(e),elapsed_sec=round(time.monotonic()-START,3),device_count=torch.cuda.device_count())),flush=True)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl74-matched-depth-dual-device-lora-20261224'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=800 and day>=160 and math.isfinite(day),'full paired budget unavailable'
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=80,max_gpu_device_min=160,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          for repo in ('name-kaggle','gga-kaggle'):
+              for phase in ['in_progress','queued','pending','waiting','requested']:
+                  ids=subprocess.check_output(['gh','api','--paginate',f'repos/kolihhan/{repo}/actions/runs?status={phase}&per_page=100','--jq','.workflow_runs[].id'],text=True,timeout=25).split()
+                  assert all(repo=='name-kaggle' and x==os.environ['GITHUB_RUN_ID'] for x in ids),'other active Action'
+              print(repo,'other active=0',flush=True)
+          code='PAIR_TOTAL_BUDGET='+repr(float(remaining))+'\n'+Path('paired.py').read_text();compile(code,'private_gpu','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target;req.new_title='NTL74 Matched Depth Dual Device LoRA 20261224'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=True;req.machine_shape='NvidiaTeslaT4';req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=4800;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm'];req.kernel_data_sources=[];req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json())
+          assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and wire.get('machineShape')=='NvidiaTeslaT4' and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1'] and not wire.get('kernelDataSources')
+          print('one_write_begin private=true offline=true GPU=true cap=4800 seconds max_device_min=160',flush=True)
+          with api.build_kaggle_client() as c:
+              try:response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output:return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try:events=json.loads(raw)
+              except ValueError:events=None
+              if isinstance(events,list):raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          for _ in range(116):
+              time.sleep(45)
+              status=read_exact()
+              print('native_v1='+status,flush=True)
+              if status=='COMPLETE':
+                  lines=read_exact(True)
+                  tag='NTL74_RESULT'
+                  obj,=[json.loads(x[len(tag)+1:]) for x in lines if x.startswith(tag+' ')]
+                  assert obj.get('status') in ('complete','budget_stop')
+                  if obj['status']=='complete':
+                      assert set(obj)=={'status','control','candidate','delta_ba','ci95','rescues','regressions','elapsed_sec','device_count','passes'}
+                      for k in ('control','candidate'):
+                          assert set(obj[k])=={'ba','nll','top3','coverage','max_share','trainable','updates','skips','train_rows','seconds','peak_gb'}
+                          assert all(isinstance(v,(int,float)) and math.isfinite(v) for v in obj[k].values())
+                  else:assert set(obj)=={'status','reason','elapsed_sec','device_count'} and obj['reason'] in ('hard_wall','complete_pair_not_feasible')
+                  for line in lines:
+                      for prefix in ('NTL74_GPU_PROBE ','NTL74_INPUT ','NTL74_RUNTIME ','NTL74_EPOCH '):
+                          if line.startswith(prefix):
+                              obj2=json.loads(line[len(prefix):])
+                              assert all(isinstance(v,(int,float)) and math.isfinite(v) for v in obj2.values())
+                              print(prefix+json.dumps(obj2,allow_nan=False),flush=True)
+                  print(tag+' '+json.dumps(obj,allow_nan=False),flush=True)
+                  break
+              if status in ('ERROR','FAILED','CANCELED','CANCELLED'):
+                  print('native_failed_stop_no_resave',flush=True)
+                  r=ApiListKernelSessionOutputRequest()
+                  r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+                  try:
+                      with api.build_kaggle_client() as c:
+                          raw=c.kernels.kernels_api_client.list_kernel_session_output(r).log or ''
+                      # Keep private raw output local; publish only allowlisted diagnostics.
+                      try:events=json.loads(raw)
+                      except ValueError:events=None
+                      plain=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name') in ('stdout','stderr')) if isinstance(events,list) else raw
+                      plain=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]','',plain)
+                      for marker in ('nonfinite_gradient_strict','nonfinite_loss','missing_gradient','zero_grad','tokenizer_config_sha256','shard_sha','model_arch','target_support','gpu_probe_nonfinite','gpu_probe_zero','gpu_probe_support','plain_adapter_support','complete_pair_not_feasible'):
+                          if re.search(r'(?m)^\s*RuntimeError:\s*'+re.escape(marker)+r'\s*$',plain): print('NTL74_FAILURE_TERMINAL '+marker,flush=True)
+                      print('NTL74_FAILURE_LOG_BYTES '+str(len(raw.encode())),flush=True)
+                  except Exception as exc:
+                      print('NTL74_FAILURE_READBACK '+type(exc).__name__,flush=True)
+                  raise SystemExit(1)
+          else:raise SystemExit('readback time budget reached')
+          q=api.quota_view().gpu_quota
+          print('post_remaining_min=',round((q.total_time_allowed-q.time_used).total_seconds()/60,3))
+          PY
+          python -m py_compile paired.py launch.py
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Fresh native census and GPU budget then one private launch
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
