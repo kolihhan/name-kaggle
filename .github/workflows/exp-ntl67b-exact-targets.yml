@@ -1,0 +1,116 @@
+# NTL67B: one targeted correction after NTL67 failed in PEFT root-layer matching.
+# Exact full module names, common prefix 0..17, independent head and minibatch RNG.
+# Synthetic architecture only; no BA or production timing claim.
+name: NTL67B exact LoRA target preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl67b-exact-targets.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  contract:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Whole-repository in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned CPU dependencies without credentials
+        run: |
+          set -eu
+          python -m pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --quiet transformers==4.53.3 peft==0.16.0 accelerate==1.8.1 numpy==1.26.4
+      - name: Actual tiny Qwen3 adapter contract test, no competition data
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          python - <<'PY'
+          import ast,hashlib,json,urllib.request,types,re,sys
+          import torch
+          from torch import nn
+          from torch.utils.data import DataLoader
+          from transformers import Qwen3Config,Qwen3Model
+          from peft import LoraConfig,get_peft_model
+          torch.set_num_threads(2)
+          ref='e98aba9b0567642afc63ac89f825c00a66b56732'
+          raw=urllib.request.urlopen('https://raw.githubusercontent.com/kolihhan/name-kaggle/'+ref+'/research/ntl66_lora_pilot.py',timeout=25).read()
+          assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()=='8e30322cd5b07fc57fd571302c295c8406acec50'
+          tree=ast.parse(raw)
+          run=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='run_pilot')
+          def assignment(name):
+              return next(n for n in run.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id==name for t in n.targets))
+          nodes=[assignment(n) for n in ('target_modules','layers_to_transform','lora_cfg')]
+          pool_node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='mean_pool_hidden')
+          scope={}
+          exec(compile(ast.Module(body=[pool_node],type_ignores=[]),'<pool>','exec'),scope)
+          pool=scope['mean_pool_hidden']
+          # Tiny random Qwen3 with real 36 layer structure; no pretrained weights, no competition rows.
+          def make(arm,corrected=False):
+              torch.manual_seed(42)
+              cfg=types.SimpleNamespace(layer_idx=-1 if arm=='last' else 18,lora_r=4,lora_alpha=8,lora_dropout=.05)
+              conf=Qwen3Config(vocab_size=128,hidden_size=32,intermediate_size=64,num_hidden_layers=36,num_attention_heads=4,num_key_value_heads=2,head_dim=8,max_position_embeddings=64,use_cache=False)
+              model=Qwen3Model(conf)
+              captured={}
+              h17=model.layers[17].register_forward_hook(lambda m,i,o: captured.__setitem__(17,o[0] if isinstance(o,tuple) else o))
+              h18=model.layers[18].register_forward_hook(lambda m,i,o: captured.__setitem__(18,o[0] if isinstance(o,tuple) else o))
+              env={'cfg':cfg,'LoraConfig':LoraConfig}
+              exec(compile(ast.Module(body=nodes,type_ignores=[]),'<original config>','exec'),env)
+              if corrected:
+                  # PEFT v0.16 prefix matcher cannot match root 'layers.N.*'; enumerate exact modules instead.
+                  wanted=set(env['target_modules'])
+                  exact=[name for name,module in model.named_modules() if isinstance(module,nn.Linear)
+                         and (m:=re.fullmatch(r'layers\.(\d+)\..*\.([^.]+)',name))
+                         and int(m.group(1))<18 and m.group(2) in wanted]
+                  assert len(exact)==18*7, (len(exact),exact[:3])
+                  env['lora_cfg'].target_modules=set(exact)
+                  env['lora_cfg'].layers_to_transform=None
+              bb=get_peft_model(model,env['lora_cfg'])
+              if corrected:torch.manual_seed(991)
+              head=nn.Linear(32,18)
+              gen=torch.Generator().manual_seed(2718) if corrected else None
+              batch_order=torch.cat(list(DataLoader(list(range(32)),batch_size=2,shuffle=True,generator=gen))).tolist()
+              hw=head.weight.detach().clone()
+              lora={n:p for n,p in bb.named_parameters() if p.requires_grad}
+              layers=sorted({int(re.search(r'\.layers\.(\d+)\.',n).group(1)) for n in lora})
+              bb.eval()
+              ids=torch.tensor([[3,11,8,0],[7,9,4,2]])
+              mask=torch.tensor([[1,1,1,0],[1,1,1,1]])
+              out=bb(input_ids=ids,attention_mask=mask,output_hidden_states=True)
+              # actual anchor was NTL63 hook on model.layers[17] (post layer 18 one-based).
+              eq17=torch.equal(out.hidden_states[18],captured[17])
+              eq18=torch.equal(out.hidden_states[19],captured[18])
+              mismatch=float((out.hidden_states[19]-captured[17]).abs().max())
+              assert eq17 and eq18 and mismatch>0
+              hs=out.hidden_states[-1] if arm=='last' else out.hidden_states[18 if corrected else 19]
+              loss=nn.functional.cross_entropy(head(pool(hs,mask).float()),torch.tensor([0,1]))
+              loss.backward()
+              active=sum(p.grad is not None and torch.isfinite(p.grad).all().item() and p.grad.abs().sum().item()>0 for p in lora.values())
+              metrics={'arm':arm,'corrected':corrected,'layers':layers,'trainable_params':sum(p.numel() for p in lora.values()),'lora_nonzero_grad_tensors':active,'head_grad_nonzero':head.weight.grad.abs().sum().item()>0,'hidden18_matches_hook17':eq17,'hidden19_matches_hook18':eq18,'hidden19_minus_hook17_max_abs':mismatch}
+              print('ARM='+json.dumps(metrics),flush=True)
+              h17.remove();h18.remove()
+              return metrics,hw,batch_order
+          c,ch,co=make('last',True);d,dh,do=make('mid',True)
+          out={'corrected_params_equal':c['trainable_params']==d['trainable_params'],'corrected_head_equal':torch.equal(ch,dh),'corrected_batch_order_equal':co==do,'corrected_both_nonzero_lora':min(c['lora_nonzero_grad_tensors'],d['lora_nonzero_grad_tensors'])>0,'corrected_both_nonzero_head':c['head_grad_nonzero'] and d['head_grad_nonzero'],'mid_hidden18_matches_hook17':d['hidden18_matches_hook17'],'both_exact_18_layers':c['layers']==d['layers']==list(range(18))}
+          print('RESULT='+json.dumps(out),flush=True)
+          assert all(out.values())
+          print('DECISION: exact module targeting resolves root layer matching and qualifies equal adapter support in synthetic model only.')
+          
+          PY
