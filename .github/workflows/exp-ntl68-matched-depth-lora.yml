@@ -1,0 +1,360 @@
+# NTL68 actual 4B paired Fold0: full 2 epoch only, no underexposed quality claim.
+# Identical 18-layer LoRA support, identical batch order/seed/head, vary readout depth.
+# 80 min wall cap / 160 device-min, no submission; fail closed if both-arm cost not feasible.
+name: NTL68 matched Qwen3-4B depth LoRA
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl68-matched-depth-lora.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  paired:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = name-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Prepare and syntax-check paired native script without credentials
+        run: |
+          set -eu
+          cat > paired.py <<'PY'
+          import gc,hashlib,json,math,time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import torch
+          from torch import nn
+          from sklearn.model_selection import GroupKFold
+          from sklearn.metrics import balanced_accuracy_score,log_loss
+          from transformers import AutoModel,AutoTokenizer,get_cosine_schedule_with_warmup
+          from peft import LoraConfig,get_peft_model
+          START=time.monotonic()
+          LIMIT=76*60
+          ROOT=Path('/kaggle/input')
+          TRAIN='40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707'
+          SPLIT='bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'
+          SHARDS=['4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241','f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826','c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965']
+          BLOBS={'config.json':'df6b6d9d0d1ce7d1456641adb64a5aefe1c4c9bc','tokenizer.json':'443909a61d429dff23010e5bddd28ff530edda00','tokenizer_config.json':'6a3829ee9491f36113e64df37573be81df0366f5','vocab.json':'4783fe10ac3adce15ac8f358ef5462739852c569','merges.txt':'31349551d90c7606f325fe0f11bbb8bd5fa0d7c7','model.safetensors.index.json':'4747b0297d3109f14db49886972e3369c9a00b2a'}
+          def verify(x,m):
+              if not x: raise RuntimeError(m)
+          def sha256(path):
+              with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def gitblob(path):
+              b=path.read_bytes();return hashlib.sha1(f'blob {len(b)}\0'.encode()+b).hexdigest()
+          class BudgetStop(RuntimeError):pass
+          def guard():
+              if time.monotonic()-START>LIMIT:raise BudgetStop('hard_wall')
+          def main():
+              verify(torch.cuda.is_available() and 1<=torch.cuda.device_count()<=2,'gpu_count')
+              train,=[p for p in [ROOT/'competitions/name-that-llm/train.csv',ROOT/'name-that-llm/train.csv'] if p.is_file()]
+              verify(sha256(train)==TRAIN,'train_sha')
+              roots=[p for p in ROOT.rglob('model-00001-of-00003.safetensors') if p.is_file()]
+              verify(len(roots)==1,'unique_model_mount');root=roots[0].parent
+              verify(len(list(root.glob('*.safetensors')))==3 and not list(root.glob('adapter*')),'base_only')
+              for i,v in enumerate(SHARDS,1):verify(sha256(root/f'model-{i:05d}-of-00003.safetensors')==v,'shard_sha')
+              for name,v in BLOBS.items():verify(gitblob(root/name)==v,'config_tokenizer_blob')
+              d=pd.read_csv(train).sort_values('id').reset_index(drop=True)
+              verify(len(d)==2699 and d.id.is_unique and not d[['id','model','prompt_id','text']].isna().any().any(),'train_shape')
+              f=np.full(len(d),-1)
+              for i,(tr,va) in enumerate(GroupKFold(5).split(d,d.model,d.prompt_id)):
+                  verify(set(d.prompt_id.iloc[tr]).isdisjoint(d.prompt_id.iloc[va]),'fold_overlap')
+                  f[va]=i
+              rows='\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r,i in zip(d.itertuples(),f))
+              verify(hashlib.sha256(rows.encode()).hexdigest()==SPLIT,'split_digest')
+              labels,y=np.unique(d.model.to_numpy(dtype=str),return_inverse=True)
+              verify(len(labels)==18,'label_coverage')
+              tr=np.flatnonzero(f!=0);va=np.flatnonzero(f==0);verify(len(np.unique(y[va]))==18 and len(np.unique(y[tr]))==18,'fold_support')
+              tok=AutoTokenizer.from_pretrained(root,local_files_only=True,trust_remote_code=False)
+              tok.padding_side='right'
+              if tok.pad_token_id is None:tok.pad_token=tok.eos_token
+              texts=d.text.astype(str).tolist();tokens=tok(texts,truncation=True,max_length=512,padding=False,add_special_tokens=True)['input_ids']
+              # Explicitly shared shuffled order, no prompt/ID feature. Dynamic padding.
+              rng=np.random.default_rng(42)
+              orders=[rng.permutation(tr) for _ in range(2)]
+              batches=[list(np.array_split(order,math.ceil(len(order)/2))) for order in orders]
+              eval_batches=list(np.array_split(va,math.ceil(len(va)/2)))
+              padded=sum(len(i)*max(len(tokens[int(x)]) for x in i) for bs in batches for i in bs)
+              n_batches=sum(map(len,batches));n_steps=sum(math.ceil(len(bs)/8) for bs in batches)
+              print('NTL68_INPUT '+json.dumps(dict(train_n=len(tr),val_n=len(va),epoch=2,steps=n_steps,padded_tokens=padded,device_count=torch.cuda.device_count())),flush=True)
+              def make_batch(ids):
+                  b=tok.pad({'input_ids':[tokens[int(i)] for i in ids]},padding=True,return_tensors='pt')
+                  return b['input_ids'].cuda(),b['attention_mask'].cuda(),torch.tensor(y[ids],dtype=torch.long,device='cuda')
+              def arm(depth):
+                  guard();started=time.monotonic();torch.manual_seed(42);torch.cuda.manual_seed_all(42)
+                  base=AutoModel.from_pretrained(root,local_files_only=True,trust_remote_code=False,use_safetensors=True,torch_dtype=torch.float16,device_map={'':0})
+                  verify(base.config.model_type=='qwen3' and len(base.layers)==36,'model_arch')
+                  names=[n for n,m in base.named_modules() if isinstance(m,nn.Linear) and n.startswith('layers.') and int(n.split('.')[1])<18 and n.split('.')[-1] in {'q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'}]
+                  verify(len(names)==126,'target_support')
+                  base.config.use_cache=False
+                  base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant':False})
+                  model=get_peft_model(base,LoraConfig(r=16,lora_alpha=32,lora_dropout=.05,bias='none',target_modules=names))
+                  model.enable_input_require_grads()
+                  # FP16 base, trainable adapters FP32, head init independent from adapter RNG.
+                  for p in model.parameters():
+                      if p.requires_grad:p.data=p.data.float()
+                  torch.manual_seed(9217)
+                  head=nn.Linear(base.config.hidden_size,18).cuda()
+                  h=hashlib.sha256(head.weight.detach().cpu().numpy().tobytes()+head.bias.detach().cpu().numpy().tobytes()).hexdigest()
+                  params=[p for p in model.parameters() if p.requires_grad]
+                  count=sum(p.numel() for p in params)
+                  opt=torch.optim.AdamW([{'params':params,'lr':1e-4},{'params':head.parameters(),'lr':5e-4}],weight_decay=.01)
+                  sched=get_cosine_schedule_with_warmup(opt,int(.08*n_steps),n_steps)
+                  scaler=torch.amp.GradScaler('cuda',init_scale=1024.)
+                  torch.manual_seed(734);torch.cuda.manual_seed_all(734)
+                  def forward(ids,mask):
+                      o=model(input_ids=ids,attention_mask=mask,output_hidden_states=True,use_cache=False)
+                      hs=o.hidden_states[depth]
+                      w=mask[...,None].float()
+                      return head((hs.float()*w).sum(1)/w.sum(1).clamp_min(1))
+                  model.train();head.train();opt.zero_grad(set_to_none=True);torch.cuda.reset_peak_memory_stats()
+                  n=0;updates=0;losses=[];step_times=[];seen=0;skips=0
+                  for epoch,bs in enumerate(batches):
+                      for start in range(0,len(bs),8):
+                          guard();group=bs[start:start+8];group_n=sum(map(len,group));t=time.monotonic();loss_total=0.
+                          for ids in group:
+                              x,mask,yy=make_batch(ids)
+                              with torch.autocast('cuda',dtype=torch.float16):
+                                  logits=forward(x,mask);loss=nn.functional.cross_entropy(logits,yy,reduction='sum')/group_n
+                              verify(bool(torch.isfinite(loss)),'nonfinite_loss')
+                              scaler.scale(loss).backward();loss_total+=float(loss.detach());seen+=len(ids);n+=1
+                          scaler.unscale_(opt)
+                          finite=all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in [*params,*head.parameters()])
+                          if not finite:raise RuntimeError('nonfinite_or_missing_gradient')
+                          if updates==0:verify(any(bool((p.grad!=0).any()) for p in params) and bool((head.weight.grad!=0).any()),'zero_grad')
+                          torch.nn.utils.clip_grad_norm_([*params,*head.parameters()],1.,error_if_nonfinite=True)
+                          old=scaler.get_scale();scaler.step(opt);scaler.update()
+                          verify(scaler.get_scale()>=old,'optimizer_skip')
+                          sched.step();opt.zero_grad(set_to_none=True);torch.cuda.synchronize();updates+=1
+                          step_times.append(time.monotonic()-t);losses.append(loss_total)
+                          if updates==3:
+                              # Conservative timing: 20% margin; full two-epoch exposure and validation for both arms.
+                              proj=1.2*float(np.mean(step_times[1:]))*n_steps+2*len(eval_batches)+60
+                              remaining=LIMIT-(time.monotonic()-START)
+                              need=(2 if depth==-1 else 1)*proj
+                              print('NTL68_RUNTIME '+json.dumps(dict(depth=depth,seconds_per_update=float(np.mean(step_times[1:])),estimated_pair_remaining_seconds=need,remaining_seconds=remaining,peak_gb=torch.cuda.max_memory_allocated()/2**30)),flush=True)
+                              if need>remaining:raise BudgetStop('complete_pair_not_feasible')
+                      print('NTL68_EPOCH '+json.dumps(dict(depth=depth,epoch=epoch+1,updates=updates,loss=float(np.mean(losses)))),flush=True)
+                  verify(updates==n_steps and seen==2*len(tr),'exposure_mismatch')
+                  model.eval();head.eval();all_logits=[]
+                  with torch.no_grad():
+                      for ids in eval_batches:
+                          guard();x,m,yy=make_batch(ids)
+                          with torch.autocast('cuda',dtype=torch.float16):z=forward(x,m)
+                          all_logits.append(z.float().cpu().numpy())
+                  z=np.concatenate(all_logits);verify(z.shape==(len(va),18) and np.isfinite(z).all(),'invalid_predictions')
+                  p=torch.softmax(torch.from_numpy(z),1).numpy()
+                  pred=p.argmax(1);metric=dict(ba=float(balanced_accuracy_score(y[va],pred)),nll=float(log_loss(y[va],p,labels=np.arange(18))),top3=float(np.mean(np.any(np.argsort(-p,axis=1)[:,:3]==y[va,None],axis=1))),coverage=len(np.unique(pred)),max_share=float(np.bincount(pred,minlength=18).max()/len(pred)),trainable=count,updates=updates,train_rows=seen,seconds=round(time.monotonic()-started,3),peak_gb=round(torch.cuda.max_memory_allocated()/2**30,3))
+                  del model,base,head,opt,sched,scaler,params
+                  gc.collect();torch.cuda.empty_cache()
+                  return p,metric,h
+              a,ma,ha=arm(-1);b,mb,hb=arm(18)
+              verify(ha==hb and ma['trainable']==mb['trainable'] and ma['updates']==mb['updates'] and ma['train_rows']==mb['train_rows'],'paired_contract')
+              old=a.argmax(1)==y[va];new=b.argmax(1)==y[va]
+              groups,gi=np.unique(d.prompt_id.to_numpy()[va],return_inverse=True)
+              counts=np.zeros((len(groups),18));diff=np.zeros_like(counts)
+              np.add.at(counts,(gi,y[va]),1);np.add.at(diff,(gi,y[va]),new.astype(int)-old.astype(int))
+              weights=np.random.default_rng(20261223).multinomial(len(groups),np.ones(len(groups))/len(groups),4000)
+              den=weights@counts;ok=(den>0).all(1);verify(ok.sum()>=3800,'bootstrap_support')
+              ci=np.quantile(((weights[ok]@diff)/den[ok]).mean(1),[.025,.975]).tolist()
+              winner=mb if mb['ba']>ma['ba'] else ma
+              delta=mb['ba']-ma['ba']
+              report=dict(status='complete',control=ma,candidate=mb,delta_ba=delta,ci95=ci,rescues=int((new&~old).sum()),regressions=int((old&~new).sum()),elapsed_sec=round(time.monotonic()-START,3),device_count=torch.cuda.device_count(),
+                passes=bool(winner['ba']>.45 and winner['coverage']>=12 and winner['max_share']<=.40 and abs(delta)>=.03 and (ci[0]>0 or ci[1]<0) and 5*(ma['seconds']+mb['seconds'])*torch.cuda.device_count()/60<PAIR_TOTAL_BUDGET))
+              # Private-only paired predictions; never forwarded to GitHub.
+              np.savez_compressed('/kaggle/working/ntl68_fold0_private.npz',id=d.id.to_numpy(dtype=str)[va],truth=y[va],control=a,candidate=b)
+              print('NTL68_RESULT '+json.dumps(report,allow_nan=False),flush=True)
+          try:main()
+          except BudgetStop as e:print('NTL68_RESULT '+json.dumps(dict(status='budget_stop',reason=str(e),elapsed_sec=round(time.monotonic()-START,3),device_count=torch.cuda.device_count())),flush=True)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl68-matched-depth-lora-20261223'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=800 and day>=160 and math.isfinite(day),'full paired budget unavailable'
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=80,max_gpu_device_min=160,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          for repo in ('name-kaggle','gga-kaggle'):
+              for phase in ['in_progress','queued','pending','waiting','requested']:
+                  ids=subprocess.check_output(['gh','api','--paginate',f'repos/kolihhan/{repo}/actions/runs?status={phase}&per_page=100','--jq','.workflow_runs[].id'],text=True,timeout=25).split()
+                  assert all(repo=='name-kaggle' and x==os.environ['GITHUB_RUN_ID'] for x in ids),'other active Action'
+              print(repo,'other active=0',flush=True)
+          code='PAIR_TOTAL_BUDGET='+repr(float(remaining))+'\n'+Path('paired.py').read_text();compile(code,'private_gpu','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target;req.new_title='NTL68 Matched Depth LoRA 20261223'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook'
+          req.enable_gpu=True;req.machine_shape='NvidiaTeslaT4';req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=4800;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm'];req.kernel_data_sources=[];req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          wire=json.loads(req.to_json())
+          assert wire.get('isPrivate') is True and wire.get('enableGpu') is True and wire.get('machineShape')=='NvidiaTeslaT4' and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('modelDataSources')==['qwen-lm/qwen-3/transformers/4b-base/1'] and not wire.get('kernelDataSources')
+          print('one_write_begin private=true offline=true GPU=true cap=4800 seconds max_device_min=160',flush=True)
+          with api.build_kaggle_client() as c:
+              try:response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:
+                  print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not response.invalid_competition_sources,'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and isinstance(d.get('kernelId'),int)
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\\.)?kaggle\\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          print('accepted_target='+target+' version=1',flush=True)
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output:return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try:events=json.loads(raw)
+              except ValueError:events=None
+              if isinstance(events,list):raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          for _ in range(116):
+              time.sleep(45)
+              status=read_exact()
+              print('native_v1='+status,flush=True)
+              if status=='COMPLETE':
+                  lines=read_exact(True)
+                  tag='NTL68_RESULT'
+                  obj,=[json.loads(x[len(tag)+1:]) for x in lines if x.startswith(tag+' ')]
+                  assert obj.get('status') in ('complete','budget_stop')
+                  if obj['status']=='complete':
+                      assert set(obj)=={'status','control','candidate','delta_ba','ci95','rescues','regressions','elapsed_sec','device_count','passes'}
+                      for k in ('control','candidate'):
+                          assert set(obj[k])=={'ba','nll','top3','coverage','max_share','trainable','updates','train_rows','seconds','peak_gb'}
+                          assert all(isinstance(v,(int,float)) and math.isfinite(v) for v in obj[k].values())
+                  else:assert set(obj)=={'status','reason','elapsed_sec','device_count'} and obj['reason'] in ('hard_wall','complete_pair_not_feasible')
+                  for line in lines:
+                      for prefix in ('NTL68_INPUT ','NTL68_RUNTIME ','NTL68_EPOCH '):
+                          if line.startswith(prefix):
+                              obj2=json.loads(line[len(prefix):])
+                              assert all(isinstance(v,(int,float)) and math.isfinite(v) for v in obj2.values())
+                              print(prefix+json.dumps(obj2,allow_nan=False),flush=True)
+                  print(tag+' '+json.dumps(obj,allow_nan=False),flush=True)
+                  break
+              if status in ('ERROR','FAILED','CANCELED','CANCELLED'):
+                  print('native_failed_stop_no_resave');raise SystemExit(1)
+          else:raise SystemExit('readback time budget reached')
+          q=api.quota_view().gpu_quota
+          print('post_remaining_min=',round((q.total_time_allowed-q.time_used).total_seconds()/60,3))
+          PY
+          python -m py_compile paired.py launch.py
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Fresh native census and GPU budget then one private launch
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
