@@ -1,0 +1,127 @@
+# NTL68 failed-native readback only; original exact ref / v1 / accepted id 154323094.
+# No native write, no GPU allocation, no raw log output, no reruns.
+name: NTL68 exact error diagnosis
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl68-error-readback.yml']
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other runs=0"
+            done
+          done
+      - name: Install pinned trusted Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Prepare read-only checker
+        run: |
+          set -eu
+          umask 077
+          cat > readback.py <<'PY'
+          import csv,io,json,math,re,subprocess
+          from datetime import datetime,timezone,timedelta
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest
+          def cli(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              assert p.returncode==0,'trusted CLI read failed'
+              return p.stdout
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          raw=cli('quota','--format','json')
+          for i,ch in enumerate(raw):
+              if ch!='[':continue
+              try:resources=json.JSONDecoder().raw_decode(raw[i:])[0]
+              except ValueError:continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1:break
+          else:raise RuntimeError('unknown quota')
+          now=datetime.now(timezone.utc);reset=datetime.fromisoformat(g[0]['refreshAt'])
+          remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          assert reset>now and math.isfinite(remaining) and remaining>=0
+          print('budget='+json.dumps(dict(remaining_min=remaining,reserved_min=q.time_reserved.total_seconds()/60,day_share_min=remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),reset=reset.isoformat(),paid_scaling=False)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          row,=[r for r in ledger if r.get('ref')=='60037620']
+          score=float(row['publicScore']);assert math.isfinite(score) and 0<=score<=1 and str(row['status']).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(score),flush=True)
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          receipts=[]
+          for r in ledger:
+              t=datetime.fromisoformat(r['date'].replace('Z','+00:00'));t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(r['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:receipts.append(r['ref'])
+          print('myt_day_receipts='+json.dumps(receipts),flush=True)
+          target='kolihhan/ntl68-matched-depth-lora-20261223'
+          def req(cls):
+              r=cls();r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1';return r
+          with api.build_kaggle_client() as c:
+              svc=c.kernels.kernels_api_client
+              try:state=svc.get_kernel_session_status(req(ApiGetKernelSessionStatusRequest)).status.name
+              except Exception as e:
+                  print('exact_status_read_failed http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);raise SystemExit(2)
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED'}
+              print('native_154323094_v1='+state,flush=True)
+              if state in {'QUEUED','RUNNING','PENDING','INITIALIZING'}:raise SystemExit(0)
+              try:raw=svc.list_kernel_session_output(req(ApiListKernelSessionOutputRequest)).log or ''
+              except Exception as e:
+                  print('exact_output_read_failed http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True);raise SystemExit(2)
+          try:events=json.loads(raw)
+          except ValueError:events=None
+          if isinstance(events,list):raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name') in ('stdout','stderr'))
+          # No raw traceback, input examples, paths, strings or environment values leave the private log.
+          cats={
+              'cuda_oom':r'CUDA out of memory|OutOfMemoryError',
+              'dependency_missing':r'ModuleNotFoundError|ImportError',
+              'assertion':r'AssertionError',
+              'type_error':r'TypeError',
+              'value_error':r'ValueError',
+              'file_not_found':r'FileNotFoundError',
+              'runtime_error':r'RuntimeError',
+              'shape_error':r'shape mismatch|size mismatch|mat1 and mat2',
+              'dtype_mismatch':r'expected scalar type|same dtype|expected.*dtype',
+              'nonfinite_gradient':r'nonfinite|non-finite|NaN|infinite gradient',
+              'checkpoint_incompatible':r'gradient checkpointing|requires_grad',
+              'process_killed':r'Killed|SIGKILL|exit code 137',
+              'digest_guard':r'digest|sha256|hash mismatch',
+              'cuda_unavailable':r'CUDA unavailable|no CUDA GPUs|CUDA driver',
+              'disk_space':r'No space left on device',
+              'timeout':r'TimeoutError|time limit exceeded',
+          }
+          print('native_error_categories='+json.dumps([k for k,p in cats.items() if re.search(p,raw,re.I)]),flush=True)
+          nums=[]
+          for line in raw.splitlines():
+              for prefix in ('NTL68_INPUT ','NTL68_RUNTIME ','NTL68_EPOCH '):
+                  if line.startswith(prefix):
+                      try:obj=json.loads(line[len(prefix):])
+                      except ValueError:continue
+                      if isinstance(obj,dict) and set(obj)<=set('train_n val_n epoch steps padded_tokens device_count depth seconds_per_update estimated_pair_remaining_seconds remaining_seconds peak_gb updates loss'.split()) and all(type(v) in (int,float) and math.isfinite(v) for v in obj.values()):
+                          print(prefix+json.dumps(obj,allow_nan=False),flush=True)
+              m=re.search(r'File "[^"]*/(?:paired\.py|__notebook__\.py)", line (\d+)',line)
+              if m:nums.append(int(m.group(1)))
+          print('native_source_line_numbers='+json.dumps(nums[-20:]),flush=True)
+          print('native_log_bytes='+str(len(raw.encode('utf-8'))),flush=True)
+          print('result_marker_present='+str(any(x.startswith('NTL68_RESULT ') for x in raw.splitlines())),flush=True)
+          PY
+          python -m py_compile readback.py
+      - name: Exact terminal readback and free quota
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -u readback.py
