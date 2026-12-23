@@ -1,0 +1,118 @@
+name: NTL75 Open Pool CPU Clean Audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl75-open-pool-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install pinned kaggle client
+        run: python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Launch private CPU audit (0 GPU) and readback
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > audit.py <<'PY'
+          import hashlib, json, re, time
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          from sklearn.model_selection import GroupKFold
+          START = time.monotonic()
+          ROOT = Path('/kaggle/input')
+          TRAIN_SHA = '40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707'
+          SPLIT_SHA = 'bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'
+          def sha256(p):
+              with p.open('rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
+          def emit(t, d): print(t + ' ' + json.dumps(d, allow_nan=False), flush=True)
+          def bflag(df, c):
+              if c not in df.columns: return np.zeros(len(df), dtype=bool)
+              s = df[c]
+              if pd.api.types.is_bool_dtype(s): return s.fillna(False).to_numpy(dtype=bool)
+              return s.fillna(0).astype(str).str.lower().isin({'1','true','yes','t'}).to_numpy(dtype=bool)
+          def nhash(t): return hashlib.sha1(re.sub(r'\s+', ' ', str(t)).strip().lower().encode('utf-8','ignore')).hexdigest()
+          tp, = [p for p in [ROOT/'competitions/name-that-llm/train.csv', ROOT/'name-that-llm/train.csv'] if p.is_file()]
+          assert sha256(tp) == TRAIN_SHA
+          tr = pd.read_csv(tp).sort_values('id').reset_index(drop=True)
+          assert len(tr) == 2699 and tr.id.is_unique
+          f = np.full(len(tr), -1)
+          for i, (a, b) in enumerate(GroupKFold(5).split(tr, tr.model, tr.prompt_id)): f[b] = i
+          assert hashlib.sha256('\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r, i in zip(tr.itertuples(), f)).encode()).hexdigest() == SPLIT_SHA
+          pp, = [p for p in ROOT.rglob('ntl_open_pool.parquet') if p.is_file()]
+          df = pd.read_parquet(pp)
+          emit('NTL75_POOL_META', {'file': pp.name, 'mb': round(pp.stat().st_size/1048576, 2), 'sha256': sha256(pp), 'rows': len(df), 'cols': list(df.columns)})
+          labels = sorted(tr.model.astype(str).unique().tolist()); assert len(labels) == 18
+          th = {nhash(x) for x in tr.text.astype(str)}
+          mv = df.model.astype(str).isin(labels).to_numpy() & df.text.notna().to_numpy() & (df.text.astype(str).str.strip().str.len().to_numpy() > 0)
+          fn, fr, fk, fka, fg = bflag(df,'flag_near_train_prompt'), bflag(df,'flag_train_prompt_regen'), bflag(df,'flag_kb_proxy'), bflag(df,'flag_kb_proxy_after_ruling'), bflag(df,'flag_gemini37_routing_risk')
+          fc = (pd.to_numeric(df['max_cos_train'], errors='coerce').fillna(0.0).to_numpy() >= 0.85) if 'max_cos_train' in df.columns else np.zeros(len(df), dtype=bool)
+          w = pd.to_numeric(df['w'], errors='coerce').fillna(0.0).to_numpy(dtype=np.float64) if 'w' in df.columns else np.ones(len(df), dtype=np.float64)
+          eo = np.array([nhash(t) in th if ok else False for t, ok in zip(df.text, mv)], dtype=bool)
+          mn = mv & (~fn) & (~fr) & (~eo) & (~fc) & (w > 0)
+          ms = mn & (~fk) & (~fka) & (~fg)
+          emit('NTL75_WATERFALL', {'raw': len(df), 'valid': int(mv.sum()), 'drop_near': int((mv&fn).sum()), 'drop_regen': int((mv&fr).sum()), 'drop_exact': int((mv&eo).sum()), 'drop_cos85': int((mv&fc).sum()), 'perm_clean': int(mn.sum()), 'drop_kb': int((mn&(fk|fka)).sum()), 'drop_gem37': int((mn&fg).sum()), 'strict_clean': int(ms.sum())})
+          models = df.model.astype(str).to_numpy()
+          words = pd.to_numeric(df['n_words'], errors='coerce').fillna(0).to_numpy() if 'n_words' in df.columns else df.text.astype(str).str.split().str.len().to_numpy()
+          pm = {}
+          for l in labels:
+              ir, ip, is_ = models==l, (models==l)&mn, (models==l)&ms
+              pm[l] = {'raw': int(ir.sum()), 'perm': int(ip.sum()), 'strict': int(is_.sum()), 'w_med': round(float(np.median(w[is_])),4) if is_.any() else 0.0, 'words_med': int(np.median(words[is_])) if is_.any() else 0}
+          emit('NTL75_PER_MODEL', pm)
+          if 'source_license' in df.columns:
+              emit('NTL75_LICENSES', {str(k): int(v) for k, v in df.loc[ms,'source_license'].fillna('MISSING').astype(str).value_counts().items()})
+          if 'gen_reasoning' in df.columns:
+              ik = (models=='kimi-k3') & ms
+              kr = {}
+              if ik.any():
+                  sr, sw = df.loc[ik,'gen_reasoning'].fillna('MISSING').astype(str).to_numpy(), w[ik]
+                  for rv in sorted(set(sr)):
+                      rm = sr==rv; kr[rv] = {'n': int(rm.sum()), 'w_med': round(float(np.median(sw[rm])),4)}
+              emit('NTL75_KIMI_REASONING', kr)
+          mins, minp = min(v['strict'] for v in pm.values()), min(v['perm'] for v in pm.values())
+          emit('NTL75_RESULT', {'status': 'complete', 'elapsed_sec': round(time.monotonic()-START, 2), 'min_strict': mins, 'min_perm': minp, 'rec_cap': min(3000, mins if mins>=500 else minp)})
+          PY
+          python3 -m py_compile audit.py
+          python3 -u - <<'PY'
+          import json, os, subprocess, time
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest, ApiSaveKernelRequest, KernelExecutionType
+          target = 'kolihhan/ntl75-open-pool-cpu-audit-20261224'
+          code = Path('audit.py').read_text()
+          req = ApiSaveKernelRequest()
+          req.slug = target; req.new_title = 'NTL75 Open Pool CPU Audit 20261224'
+          req.text = json.dumps({'cells': [{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}], 'metadata': {'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}}, 'nbformat':4,'nbformat_minor':4})
+          req.language='python'; req.kernel_type='notebook'; req.enable_gpu=False; req.enable_tpu=False; req.enable_internet=False; req.is_private=True
+          req.session_timeout_seconds=900; req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']; req.dataset_data_sources=['crtproduction/name-that-llm-open-pool']; req.kernel_data_sources=[]; req.model_data_sources=[]
+          with api.build_kaggle_client() as c: resp = c.kernels.kernels_api_client.save_kernel(req)
+          assert not resp.error and not resp.invalid_competition_sources, f'save_rejected: {resp.error}'
+          ver = str(json.loads(resp.to_json()).get('versionNumber', 1))
+          print(f'launched version={ver} gpu=false', flush=True)
+          for _ in range(40):
+              time.sleep(20)
+              r = ApiGetKernelSessionStatusRequest(); r.user_name, r.kernel_slug, r.version_label = *target.split('/'), f'v{ver}'
+              with api.build_kaggle_client() as c: st = c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
+              print(f'native_v{ver}={st}', flush=True)
+              if st in ('COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'):
+                  ro = ApiListKernelSessionOutputRequest(); ro.user_name, ro.kernel_slug, ro.version_label = *target.split('/'), f'v{ver}'
+                  with api.build_kaggle_client() as c: raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
+                  try: ev = json.loads(raw); lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
+                  except ValueError: lines = raw.splitlines()
+                  for ln in lines:
+                      if ln.startswith('NTL75_'): print(ln, flush=True)
+                  if st != 'COMPLETE':
+                      for ln in lines[-30:]: print(ln, flush=True)
+                      raise SystemExit(1)
+                  break
+          else: raise SystemExit('timeout')
+          PY
