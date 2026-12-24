@@ -1,0 +1,288 @@
+name: NTL78 Sibling Specialists Fold0 GPU
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl78-sibling-specialists.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  specialists:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Install pinned kaggle client
+        run: python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Launch dual-T4 NTL78 sibling specialists and readback
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > specialist.py <<'PY'
+          import hashlib, json, math, os, re, sys, time, traceback
+          from pathlib import Path
+          import numpy as np, pandas as pd, torch
+          from torch import nn
+          from sklearn.model_selection import GroupKFold
+          from sklearn.metrics import balanced_accuracy_score, log_loss
+          from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
+
+          START = time.monotonic()
+          LIMIT = 82 * 60
+          ROOT = Path('/kaggle/input')
+          WORK = Path('/kaggle/working')
+          FAM = sys.argv[1]
+          FAMS = {
+              'claude5': ['claude-fable-5','claude-opus-4-6','claude-opus-4-8','claude-opus-5','claude-sonnet-5'],
+              'openai5': ['gpt-5.5','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-6-astra'],
+          }
+          MEMBERS = FAMS[FAM]
+          N_CLS = len(MEMBERS)
+          TRAIN_SHA = '40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707'
+          SPLIT_SHA = 'bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'
+          POOL_SHA = 'f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607'
+          TOK_SHA = '5a7303fcb1a27ede63134a2cbd61d5282c247ca6d769ce4746d4ffa124aedd63'
+          SHARDS = [
+              '4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241',
+              'f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826',
+              'c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965',
+          ]
+          MAX_LEN, BS, ACCUM1, ACCUM2, MAX_PANELS, S2_EPOCHS = 384, 4, 8, 4, 2500, 4
+
+          def sha256(p):
+              with p.open('rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
+          def emit(t, d): print(f'{t} {json.dumps(d, allow_nan=False)}', flush=True)
+          def bflag(df, c):
+              if c not in df.columns: return np.zeros(len(df), dtype=bool)
+              s = df[c]
+              return s.fillna(False).to_numpy(dtype=bool) if pd.api.types.is_bool_dtype(s) else s.fillna(0).astype(str).str.lower().isin({'1','true','yes','t'}).to_numpy(dtype=bool)
+          def nhash(t): return hashlib.sha1(re.sub(r'\s+', ' ', str(t)).strip().lower().encode('utf-8','ignore')).hexdigest()
+
+          class PlainLoRALinear(nn.Module):
+              def __init__(self, base_linear: nn.Linear, r: int = 16, alpha: float = 32.0, drop: float = 0.05):
+                  super().__init__()
+                  self.base = base_linear
+                  for p in self.base.parameters(): p.requires_grad = False
+                  in_f, out_f = base_linear.in_features, base_linear.out_features
+                  self.scale = alpha / r
+                  self.drop = nn.Dropout(drop)
+                  dev = base_linear.weight.device
+                  self.A = nn.Parameter(torch.empty(r, in_f, dtype=torch.float32, device=dev))
+                  self.B = nn.Parameter(torch.zeros(out_f, r, dtype=torch.float32, device=dev))
+                  nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+              def forward(self, x):
+                  out = self.base(x)
+                  delta = (self.drop(x.float()) @ self.A.t()) @ self.B.t()
+                  return out + (delta * self.scale).to(out.dtype)
+
+          def inject_lora(base, max_layers):
+              targets = {'q_proj','k_proj','v_proj','o_proj','gate_proj','up_proj','down_proj'}
+              count = 0
+              for i in range(max_layers):
+                  layer = base.layers[i]
+                  for sub_name in ('self_attn', 'mlp'):
+                      sub = getattr(layer, sub_name)
+                      for attr in list(targets):
+                          if hasattr(sub, attr) and isinstance(getattr(sub, attr), nn.Linear):
+                              setattr(sub, attr, PlainLoRALinear(getattr(sub, attr)))
+                              count += 1
+              return count
+
+          def eval_fam(model, head, eval_batches, tokens, y_va, tok, device):
+              model.eval(); head.eval(); outs = []
+              with torch.no_grad():
+                  for ids in eval_batches:
+                      b = tok.pad({'input_ids': [tokens[int(i)] for i in ids]}, padding=True, return_tensors='pt')
+                      x, m = b['input_ids'].to(device), b['attention_mask'].to(device)
+                      with torch.autocast('cuda', dtype=torch.float16):
+                          hs = model(input_ids=x, attention_mask=m, output_hidden_states=False, use_cache=False).last_hidden_state
+                      wm = m[..., None].float()
+                      z = head((hs.float() * wm).sum(1) / wm.sum(1).clamp_min(1.0))
+                      outs.append(z.float().cpu().numpy())
+              z = np.concatenate(outs, 0)
+              p = torch.softmax(torch.from_numpy(z), 1).numpy()
+              pred = p.argmax(1)
+              rec = {MEMBERS[c]: round(float((pred[y_va==c]==c).mean()), 3) for c in range(N_CLS)}
+              return p, {
+                  'ba': round(float(balanced_accuracy_score(y_va, pred)), 5),
+                  'nll': round(float(log_loss(y_va, p, labels=np.arange(N_CLS))), 5),
+                  'cov': int(len(np.unique(pred))),
+                  'max_share': round(float(np.bincount(pred, minlength=N_CLS).max() / len(pred)), 4),
+              }, rec
+
+          def main():
+              device = torch.device('cuda:0')
+              tp, = [p for p in [ROOT/'competitions/name-that-llm/train.csv', ROOT/'name-that-llm/train.csv'] if p.is_file()]
+              assert sha256(tp) == TRAIN_SHA
+              tr_df = pd.read_csv(tp).sort_values('id').reset_index(drop=True)
+              folds = np.full(len(tr_df), -1)
+              for i, (_, b) in enumerate(GroupKFold(5).split(tr_df, tr_df.model, tr_df.prompt_id)): folds[b] = i
+              assert hashlib.sha256('\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r, i in zip(tr_df.itertuples(), folds)).encode()).hexdigest() == SPLIT_SHA
+
+              lbl2id = {m: i for i, m in enumerate(MEMBERS)}
+              fam_mask = tr_df.model.isin(lbl2id).to_numpy()
+              tr_idx = np.flatnonzero((folds != 0) & fam_mask)
+              va_idx = np.flatnonzero((folds == 0) & fam_mask)
+              y_off = tr_df.model.map(lbl2id).fillna(-1).astype(np.int64).to_numpy()
+
+              pp, = [p for p in ROOT.rglob('ntl_open_pool.parquet') if p.is_file()]
+              assert sha256(pp) == POOL_SHA
+              pool = pd.read_parquet(pp)
+              th = {nhash(x) for x in tr_df.text.astype(str)}
+              mv = pool.model.astype(str).isin(lbl2id).to_numpy() & pool.text.notna().to_numpy() & pool.prompt_canon.notna().to_numpy()
+              w = pd.to_numeric(pool['w'], errors='coerce').fillna(0.0).to_numpy(dtype=np.float64)
+              eo = np.array([nhash(t) in th if ok else False for t, ok in zip(pool.text, mv)], dtype=bool)
+              ms = mv & (~bflag(pool,'flag_near_train_prompt')) & (~bflag(pool,'flag_train_prompt_regen')) & (~bflag(pool,'flag_kb_proxy')) & (~bflag(pool,'flag_kb_proxy_after_ruling')) & (~bflag(pool,'flag_gemini37_routing_risk')) & (~eo) & (w > 0)
+              clean = pool.loc[ms, ['model', 'prompt_canon', 'text', 'w']].copy()
+              clean['prompt_canon'] = clean['prompt_canon'].astype(str).str.strip()
+              clean = clean[clean['prompt_canon'].str.len() > 0]
+              clean = clean.sort_values('w', ascending=False).drop_duplicates(['prompt_canon', 'model'], keep='first')
+              p_stats = clean.groupby('prompt_canon').agg(n=('model', 'nunique'), wm=('w', 'mean')).reset_index()
+              full_p = p_stats[p_stats['n'] == N_CLS].sort_values(['wm', 'prompt_canon'], ascending=[False, True]).head(MAX_PANELS)
+              s1_df = clean[clean['prompt_canon'].isin(set(full_p['prompt_canon']))].copy().reset_index(drop=True)
+              s1_df['y'] = s1_df['model'].map(lbl2id).astype(np.int64)
+
+              mroot = [p.parent for p in ROOT.rglob('model-00001-of-00003.safetensors') if p.is_file()][0]
+              for i, sv in enumerate(SHARDS, 1): assert sha256(mroot/f'model-{i:05d}-of-00003.safetensors') == sv
+              assert sha256(mroot/'tokenizer_config.json') == TOK_SHA
+
+              tok = AutoTokenizer.from_pretrained(mroot, local_files_only=True, trust_remote_code=False)
+              tok.padding_side = 'right'
+              if tok.pad_token_id is None: tok.pad_token = tok.eos_token
+              s1_toks = tok(s1_df.text.astype(str).tolist(), truncation=True, max_length=MAX_LEN, padding=False)['input_ids']
+              s1_y = s1_df.y.to_numpy(dtype=np.int64)
+              off_toks = tok(tr_df.text.astype(str).tolist(), truncation=True, max_length=MAX_LEN, padding=False)['input_ids']
+              eval_batches = list(np.array_split(va_idx, math.ceil(len(va_idx) / BS)))
+
+              torch.manual_seed(42); torch.cuda.manual_seed_all(42)
+              base = AutoModel.from_pretrained(mroot, local_files_only=True, trust_remote_code=False, use_safetensors=True, torch_dtype=torch.float16, device_map={'': 0})
+              for p in base.parameters(): p.requires_grad = False
+              base.layers = nn.ModuleList(list(base.layers)[:18])
+              base.norm = nn.Identity()
+              base.config.num_hidden_layers = 18
+              n_lora = inject_lora(base, 18)
+              base.config.use_cache = False
+              base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+              base.enable_input_require_grads()
+              head = nn.Linear(base.config.hidden_size, N_CLS, dtype=torch.float32, device=device)
+              lora_params = [p for p in base.parameters() if p.requires_grad]
+              all_params = [*lora_params, *head.parameters()]
+              rng = np.random.default_rng(42)
+
+              def train_epoch(idxs, toks_arr, y_arr, opt, sched, accum, tag):
+                  base.train(); head.train(); opt.zero_grad(set_to_none=True)
+                  order = rng.permutation(idxs)
+                  mbs = list(np.array_split(order, math.ceil(len(order) / BS)))
+                  losses, skips, upd = [], 0, 0
+                  t_ep = time.monotonic()
+                  for st in range(0, len(mbs), accum):
+                      if time.monotonic() - START > LIMIT: return False, upd, skips, round(float(np.mean(losses)), 4) if losses else 9.0
+                      grp = mbs[st:st+accum]; gn = sum(len(x) for x in grp); ltot = 0.0
+                      for ids in grp:
+                          b = tok.pad({'input_ids': [toks_arr[int(i)] for i in ids]}, padding=True, return_tensors='pt')
+                          x, m = b['input_ids'].to(device), b['attention_mask'].to(device)
+                          yy = torch.tensor(y_arr[ids], dtype=torch.long, device=device)
+                          with torch.autocast('cuda', dtype=torch.float16):
+                              hs = base(input_ids=x, attention_mask=m, output_hidden_states=False, use_cache=False).last_hidden_state
+                          wm = m[..., None].float()
+                          logits = head((hs.float() * wm).sum(1) / wm.sum(1).clamp_min(1.0))
+                          loss = nn.functional.cross_entropy(logits, yy, reduction='sum') / gn
+                          loss.backward(); ltot += float(loss.detach())
+                      if all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in all_params):
+                          torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+                          opt.step(); sched.step(); upd += 1
+                      else: skips += 1
+                      opt.zero_grad(set_to_none=True); losses.append(ltot)
+                      if upd == 5 and tag == 'stage1':
+                          emit('NTL78_SPEED', {'fam': FAM, 'sec_per_step': round((time.monotonic()-t_ep)/5, 2), 'peak_gb': round(torch.cuda.max_memory_allocated()/2**30, 2)})
+                  return True, upd, skips, round(float(np.mean(losses)), 4)
+
+              emit('NTL78_START', {'fam': FAM, 'panels': int(len(full_p)), 's1_rows': int(len(s1_df)), 's2_tr': int(len(tr_idx)), 'va': int(len(va_idx)), 'lora_modules': n_lora})
+              s1_steps = math.ceil(math.ceil(len(s1_df)/BS)/ACCUM1)
+              opt1 = torch.optim.AdamW([{'params': lora_params, 'lr': 2e-4}, {'params': head.parameters(), 'lr': 1e-3}], weight_decay=0.01)
+              sch1 = get_cosine_schedule_with_warmup(opt1, max(1, int(0.05*s1_steps)), s1_steps)
+              ok, u1, sk1, l1 = train_epoch(np.arange(len(s1_df)), s1_toks, s1_y, opt1, sch1, ACCUM1, 'stage1')
+              p_s1, m_s1, rec_s1 = eval_fam(base, head, eval_batches, off_toks, y_off[va_idx], tok, device)
+              emit('NTL78_STAGE1', {'fam': FAM, 'completed': ok, 'updates': u1, 'skips': sk1, 'train_loss': l1, 'elapsed_s': round(time.monotonic()-START,1), **m_s1})
+
+              best_ba, best_p, best_m, best_rec, best_ep = m_s1['ba'], p_s1, m_s1, rec_s1, 0
+              if ok and time.monotonic() - START < LIMIT - 120:
+                  s2_steps = S2_EPOCHS * math.ceil(math.ceil(len(tr_idx)/BS)/ACCUM2)
+                  opt2 = torch.optim.AdamW([{'params': lora_params, 'lr': 5e-5}, {'params': head.parameters(), 'lr': 2e-4}], weight_decay=0.01)
+                  sch2 = get_cosine_schedule_with_warmup(opt2, max(1, int(0.08*s2_steps)), s2_steps)
+                  for ep in range(1, S2_EPOCHS + 1):
+                      ok2, u2, sk2, l2 = train_epoch(tr_idx, off_toks, y_off, opt2, sch2, ACCUM2, 'stage2')
+                      p2, m2, rec2 = eval_fam(base, head, eval_batches, off_toks, y_off[va_idx], tok, device)
+                      emit('NTL78_STAGE2', {'fam': FAM, 'epoch': ep, 'completed': ok2, 'updates': u2, 'skips': sk2, 'train_loss': l2, 'elapsed_s': round(time.monotonic()-START,1), **m2})
+                      if m2['ba'] > best_ba: best_ba, best_p, best_m, best_rec, best_ep = m2['ba'], p2, m2, rec2, ep
+                      if not ok2: break
+
+              np.savez_compressed(WORK/f'ntl78_{FAM}_fold0_private.npz', id=tr_df.id.to_numpy(dtype=str)[va_idx], truth=y_off[va_idx], probs=best_p)
+              emit('NTL78_DONE', {'fam': FAM, 'best_ep': best_ep, 'elapsed_s': round(time.monotonic()-START,1), 'peak_gb': round(torch.cuda.max_memory_allocated()/2**30, 2), **best_m})
+              emit('NTL78_PER_CLASS', {'fam': FAM, 'recall': best_rec})
+
+          if __name__ == '__main__':
+              try: main()
+              except Exception as e:
+                  emit('NTL78_ERROR', {'fam': FAM, 'type': type(e).__name__, 'msg': str(e)[:300]})
+                  traceback.print_exc(); raise
+          PY
+          python3 -m py_compile specialist.py
+          python3 -u - <<'PY'
+          import json, os, re, time
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest, ApiSaveKernelRequest, KernelExecutionType
+          target = 'kolihhan/ntl78-sibling-specialists-fold0-20261224'
+          q = api.quota_view().gpu_quota
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
+          assert q.is_pay_to_scale_enabled is False and q.time_reserved.total_seconds() == 0 and rem >= 200
+          print('prelaunch_remaining_min=', round(rem, 3), flush=True)
+          spec_src = Path('specialist.py').read_text()
+          runner = f"""import os, subprocess, sys
+          from pathlib import Path
+          Path('specialist.py').write_text({spec_src!r})
+          p0 = subprocess.Popen([sys.executable, '-u', 'specialist.py', 'claude5'], env={{**os.environ, 'CUDA_VISIBLE_DEVICES': '0'}})
+          p1 = subprocess.Popen([sys.executable, '-u', 'specialist.py', 'openai5'], env={{**os.environ, 'CUDA_VISIBLE_DEVICES': '1'}})
+          r0, r1 = p0.wait(), p1.wait()
+          print(f'NTL78_EXIT claude5={{r0}} openai5={{r1}}', flush=True)
+          if r0 != 0 and r1 != 0: raise SystemExit(1)
+          """
+          req = ApiSaveKernelRequest()
+          req.slug = target; req.new_title = 'NTL78 Sibling Specialists Fold0 20261224'
+          req.text = json.dumps({'cells': [{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':runner}], 'metadata': {'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}}, 'nbformat':4,'nbformat_minor':4})
+          req.language='python'; req.kernel_type='notebook'; req.enable_gpu=True; req.machine_shape='NvidiaTeslaT4'; req.enable_tpu=False; req.enable_internet=False; req.is_private=True
+          req.session_timeout_seconds=5400; req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']; req.dataset_data_sources=['crtproduction/name-that-llm-open-pool']; req.kernel_data_sources=[]; req.model_data_sources=['qwen-lm/qwen-3/transformers/4b-base/1']
+          with api.build_kaggle_client() as c: resp = c.kernels.kernels_api_client.save_kernel(req)
+          assert not resp.error and not resp.invalid_competition_sources, f'save_rejected: {resp.error}'
+          meta = json.loads(resp.to_json())
+          ver = str(meta.get('versionNumber', 1))
+          actual_ref = str(meta.get('ref') or target).strip().lower()
+          actual_ref = re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/', '', actual_ref).strip('/')
+          if '/' not in actual_ref: actual_ref = 'kolihhan/' + actual_ref
+          print(f'launched ref={actual_ref} version={ver} gpu=true cap=5400s', flush=True)
+          for _ in range(140):
+              time.sleep(45)
+              r = ApiGetKernelSessionStatusRequest(); r.user_name, r.kernel_slug, r.version_label = *actual_ref.split('/'), f'v{ver}'
+              with api.build_kaggle_client() as c: st = c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
+              print(f'native_v{ver}={st}', flush=True)
+              if st in ('COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'):
+                  ro = ApiListKernelSessionOutputRequest(); ro.user_name, ro.kernel_slug, ro.version_label = *actual_ref.split('/'), f'v{ver}'
+                  with api.build_kaggle_client() as c: raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
+                  try: ev = json.loads(raw); lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
+                  except ValueError: lines = raw.splitlines()
+                  for ln in lines:
+                      if ln.startswith('NTL78_'): print(ln, flush=True)
+                  if st != 'COMPLETE':
+                      for ln in lines[-35:]: print(ln, flush=True)
+                      raise SystemExit(1)
+                  break
+          else: raise SystemExit('timeout')
+          q2 = api.quota_view().gpu_quota
+          print('post_remaining_min=', round((q2.total_time_allowed - q2.time_used).total_seconds()/60.0, 3), flush=True)
+          PY
