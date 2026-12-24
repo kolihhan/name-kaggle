@@ -1,0 +1,266 @@
+# NTL78: sibling group source exclusivity and exact served IDs, not full18 or pooled audit. Gate two sources each >=30 exact complete sibling prompts, no data export or model fit; source rights independent.
+name: NTL78 source-exclusive sibling panel qualification
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl78-sibling-source-panel.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.run_number == 1 && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Both repositories whole-run guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for repo in name-kaggle gga-kaggle; do
+            for phase in queued in_progress waiting pending requested; do
+              ids=$(gh api --paginate "repos/kolihhan/$repo/actions/runs?status=$phase&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = name-kaggle && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $phase other runs=0"
+            done
+          done
+      - name: Prepare and syntax-check source audit without credentials
+        run: |
+          set -eu
+          cat > audit.py <<'PY'
+          import hashlib,json,re,time
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          START=time.monotonic()
+          ROOT=Path('/kaggle/input')
+          p,=[p for p in ROOT.rglob('ntl_open_pool.parquet') if p.is_file()]
+          with p.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()=='f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607','pool_revision_changed'
+          trp,=[p for p in [ROOT/'competitions/name-that-llm/train.csv',ROOT/'name-that-llm/train.csv'] if p.is_file()]
+          with trp.open('rb') as f: assert hashlib.file_digest(f,'sha256').hexdigest()=='40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707','train_revision_changed'
+          tr=pd.read_csv(trp)
+          assert len(tr)==2699 and tr.id.is_unique
+          labels=sorted(tr.model.astype(str).unique())
+          assert len(labels)==18
+          cols=['text','model','source_dataset','source_license','prompt_canon','prompt_group','n_sources','gen_served_model','w','max_cos_train','flag_near_train_prompt','flag_train_prompt_regen','flag_kb_proxy','flag_kb_proxy_after_ruling','flag_gemini37_routing_risk']
+          df=pd.read_parquet(p,columns=cols)
+          assert len(df)==482593
+          def bflag(s):
+              return s.astype('string').fillna('unknown').str.lower().isin({'0','false','no','f','0.0'})
+          def h(t):
+              return hashlib.sha256(re.sub(r'\s+',' ',str(t)).strip().lower().encode()).hexdigest()
+          safe=df.model.isin(labels)&df.text.notna()&df.text.astype(str).str.strip().ne('')
+          safe &= pd.to_numeric(df.w,errors='coerce').gt(0)
+          safe &= pd.to_numeric(df.max_cos_train,errors='coerce').lt(.85)
+          for c in cols[-5:]: safe &= bflag(df[c])
+          th={h(x) for x in tr.text}
+          safe &= ~df.text.map(h).isin(th)
+          s=df.loc[safe].copy()
+          del df
+          # Source identity and prompt canon must be present; ambiguous origin/unknown license excluded.
+          s['source_dataset']=s.source_dataset.fillna('').astype(str).str.strip().str.lower()
+          s['license_key']=s.source_license.fillna('').astype(str).str.strip().str.lower()
+          lic={'attribution 4.0 international (cc by 4.0)','cc by 4.0','cc by-sa 4.0','cc-by-sa-4.0','cc0-1.0','cc by 4.0 (stated in the dataset readme; kaggle licence field unset)','cc0'}
+          validsrc=s.source_dataset.str.fullmatch(r'[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*')
+          validprompt=s.prompt_canon.notna()&s.prompt_canon.astype(str).str.strip().ne('')&s.prompt_group.notna()
+          unique_origin=pd.to_numeric(s.n_sources,errors='coerce').eq(1)
+          served=s.gen_served_model.fillna('').astype(str).str.strip().str.lower()
+          # Report whether exact served labels are present; don't silently equate aliases.
+          s['exact_served']=served.eq(s.model.astype(str).str.lower())
+          valid=validsrc&validprompt&unique_origin&s.license_key.isin(lic)
+          filter_counts=dict(valid_source=int(validsrc.sum()),valid_prompt=int(validprompt.sum()),single_origin=int(unique_origin.sum()),known_license=int(s.license_key.isin(lic).sum()),all_four=int(valid.sum()))
+          s=s.loc[valid].copy()
+          s['canon']=s.prompt_canon.map(h)
+          # Keep prompt groups exclusive to one source among all retained rows, to prevent exact overlap.
+          source_count=s.groupby('canon').source_dataset.nunique()
+          s=s[s.canon.map(source_count).eq(1)]
+          # Prefer no ambiguous row: retain only all-exact observations before dedupe, separately report declared panels.
+          families={'claude5':['claude-fable-5','claude-opus-4-6','claude-opus-4-8','claude-opus-5','claude-sonnet-5'],
+                    'openai5':['gpt-5.5','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-6-astra'],
+                    'gemini4':['gemini-3.1-pro-preview','gemini-3.6-flash','gemini-3.7-flash','gemini-3.8-flash'],
+                    'gemini3738':['gemini-3.7-flash','gemini-3.8-flash'],
+                    'glm2':['glm-5.3','glm-5.3-flash']}
+          panels={}
+          for fam,models in families.items():
+              r=s[s.model.isin(models)]
+              def coverage(rows):
+                  n=rows.groupby(['source_dataset','canon']).model.nunique()
+                  return n[n.eq(len(models))].groupby(level=0).size()
+              allcov=coverage(r)
+              exact=coverage(r[r.exact_served])
+              # Export no rows or source names; fixed family keys and numerical panel sizes only.
+              panels[fam]=dict(declared_groups=int(allcov.sum()),declared_sources=int(len(allcov)),exact_groups=int(exact.sum()),exact_sources=int(len(exact)),exact_sources_ge30=int((exact>=30).sum()),exact_top_counts=[int(x) for x in exact.sort_values(ascending=False).head(10)],ready_possible=bool((exact>=30).sum()>=2))
+          report=dict(status='complete',strict=int(safe.sum()),filters=filter_counts,source_candidate_rows=int(len(s)),panels=panels,elapsed_sec=round(time.monotonic()-START,2))
+          print('NTL78_RESULT '+json.dumps(report,allow_nan=False),flush=True)
+          PY
+          cat > launch.py <<'PY'
+          import os
+          import csv,io,json,math,re,subprocess,time
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          from concurrent.futures import ThreadPoolExecutor
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest,ApiGetKernelRequest,ApiGetKernelSessionStatusRequest,ApiListKernelSessionOutputRequest,KernelExecutionType
+          target='kolihhan/ntl78-sibling-source-panel-20261224'
+          def cli(*args):
+              r=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=24)
+              if r.returncode!=0:
+                  # Do not emit CLI output; it could contain credential or private paths.
+                  diagnostic=r.stderr+" "+r.stdout
+                  code=re.search(r"\b(401|403|404|429|500|502|503|504)\b",diagnostic)
+                  print("READ_FAILURE command="+str(args[0])+" http="+(code.group(1) if code else "unknown"),flush=True)
+                  raise RuntimeError("owned CLI query failed; no native write")
+              return r.stdout.strip()
+          terminal={'complete','completed','succeeded','success','error','failed','cancelled','canceled'}
+          allrefs=set()
+          for competition in ('name-that-llm','generalist-gaming-agent'):
+              refs=set(); tokens=set(); page=None
+              for _ in range(12):
+                  rs=api.kernels_list_with_response(mine=True,competition=competition,page_token=page,page_size=50)
+                  assert rs is not None
+                  for e in rs.kernels or []:
+                      d=json.loads(e.to_json())
+                      ref=str(d.get('ref') or getattr(e,'ref','') or '').strip().lower()
+                      ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+                      if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+                      assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref
+                      refs.add(ref)
+                  page=rs.next_page_token
+                  if not page: break
+                  assert page not in tokens
+                  tokens.add(page)
+              else: raise RuntimeError('catalog not exhausted')
+              assert refs and target not in refs
+              def state(ref):
+                  request=ApiGetKernelSessionStatusRequest()
+                  request.user_name,request.kernel_slug=ref.split('/')
+                  with api.build_kaggle_client() as client:
+                      return client.kernels.kernels_api_client.get_kernel_session_status(request).status.name.lower()
+              states=[]
+              for ref in sorted(refs):
+                  states.append(state(ref))
+                  time.sleep(0.25)
+              print('census='+json.dumps({'competition':competition,'checked':len(refs),'terminal':sum(s in terminal for s in states)}),flush=True)
+              assert all(s in terminal for s in states),'inflight or unknown no launch'
+              allrefs|=refs
+          assert target not in allrefs
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          assert q.time_reserved.total_seconds()==0,'shared GPU reserved; no launch'
+          raw=cli('quota','--format','json')
+          for pos,ch in enumerate(raw):
+              if ch!='[': continue
+              try: resources=json.JSONDecoder().raw_decode(raw[pos:])[0]
+              except ValueError: continue
+              g=[x for x in resources if isinstance(x,dict) and x.get('resource')=='GPU']
+              if len(g)==1: break
+          else: raise RuntimeError('quota refresh unknown')
+          now=datetime.now(timezone.utc); reset=datetime.fromisoformat(g[0]['refreshAt']); remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          day=remaining/max(1,math.ceil((reset-now).total_seconds()/86400))
+          assert reset>now and remaining>=0 and day>=0 and math.isfinite(day),'free quota unknown'
+          print('prelaunch_budget='+json.dumps(dict(remaining_min=remaining,reset=reset.isoformat(),daily_share_min=day,max_wall_min=15,max_gpu_device_min=0,paid_scaling=False,reserved_min=0)),flush=True)
+          raw=cli('competitions','submissions','name-that-llm','-v','-q')
+          ledger=list(csv.DictReader(io.StringIO(raw[raw.index('ref,'):])))
+          known=[r for r in ledger if r.get('ref')=='60037620']; assert len(known)==1 and str(known[0].get('status','')).endswith('COMPLETE')
+          print('official_60037620=COMPLETE public='+str(known[0].get('publicScore')),flush=True)
+          def exact_collision(obj,target):
+              d=json.loads(obj.to_json()) if hasattr(obj,'to_json') else {}
+              ref=str(d.get('ref') or getattr(obj,'ref','') or '').strip().lower()
+              ref=re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/','',ref).strip('/')
+              if not ref: ref=str(d.get('authorSlug') or d.get('userName') or '').lower()+'/'+str(d.get('slug') or d.get('kernelSlug') or '').lower()
+              assert re.fullmatch(r'kolihhan/[a-z0-9_.-]+',ref) and '..' not in ref,'unknown owned search match'
+              title=str(d.get('title') or getattr(obj,'title','') or '').lower()
+              canonical=re.sub(r'[^a-z0-9]+','-',title).strip('-')
+              return ref, (ref==target or canonical==target.split('/')[1])
+          
+          matches=set()
+          page=None
+          seen=set()
+          for _ in range(12):
+              result=api.kernels_list_with_response(mine=True,search=target.split('/')[1],page_token=page,page_size=50)
+              assert result is not None
+              for obj in result.kernels or []:
+                  ref,collision=exact_collision(obj,target)
+                  assert not collision,'previous exact target or title exists'
+                  matches.add(ref)
+              page=result.next_page_token
+              if not page: break
+              assert page not in seen
+              seen.add(page)
+          else: raise RuntimeError('search incomplete')
+          extra=matches-allrefs
+          assert all(state(r) in terminal for r in sorted(extra)), 'unknown or busy independent match'
+          print('owned_search='+json.dumps(dict(related=len(matches),additional_checked=len(extra),exact=0)),flush=True)
+          for repo in ('name-kaggle','gga-kaggle'):
+              for phase in ['in_progress','queued','pending','waiting','requested']:
+                  ids=subprocess.check_output(['gh','api','--paginate',f'repos/kolihhan/{repo}/actions/runs?status={phase}&per_page=100','--jq','.workflow_runs[].id'],text=True,timeout=25).split()
+                  assert all(repo=='name-kaggle' and x==os.environ['GITHUB_RUN_ID'] for x in ids),'other active Action'
+              print(repo,'other active=0',flush=True)
+          code=Path('audit.py').read_text();compile(code,'private_cpu','exec')
+          req=ApiSaveKernelRequest()
+          req.slug=target;req.new_title='NTL78 Sibling Source Panel 20261224'
+          req.text=json.dumps({'cells':[{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}],'metadata':{'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}},'nbformat':4,'nbformat_minor':4})
+          req.language='python';req.kernel_type='notebook';req.enable_gpu=False;req.enable_tpu=False;req.enable_internet=False;req.is_private=True
+          req.session_timeout_seconds=900;req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm'];req.dataset_data_sources=['crtproduction/name-that-llm-open-pool'];req.kernel_data_sources=[];req.model_data_sources=[]
+          wire=json.loads(req.to_json())
+          assert wire.get('isPrivate') is True and not wire.get('enableGpu') and not wire.get('enableInternet') and not wire.get('enableTpu')
+          assert wire.get('competitionDataSources')==['name-that-llm'] and wire.get('datasetDataSources')==['crtproduction/name-that-llm-open-pool'] and not wire.get('modelDataSources') and not wire.get('kernelDataSources')
+          print('one_write_begin private=true offline=true GPU=false cap=900 seconds',flush=True)
+          with api.build_kaggle_client() as c:
+              try:response=c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as exc:print('write_uncertain_no_resave='+type(exc).__name__,flush=True);raise SystemExit(2)
+          assert not response.error and not any(getattr(response,k,None) for k in ('invalid_competition_sources','invalid_dataset_sources','invalid_kernel_sources','invalid_model_sources','invalid_model_instance_sources')),'save_rejected_no_retry'
+          d=json.loads(response.to_json());print('save_returned kernel_id='+str(d.get('kernelId'))+' version='+str(d.get('versionNumber')),flush=True)
+          assert d.get('versionNumber')==1 and type(d.get('kernelId')) is int and d['kernelId']>0
+          canonical=str(d.get('ref') or target).strip().lower();canonical=re.sub(r'^(?:https://(?:www\\.)?kaggle\\.com)?/?code/','',canonical).strip('/')
+          assert canonical in (target,target.split('/')[-1]), 'ref_changed_no_resave'
+          def read_exact(output=False):
+              r=ApiListKernelSessionOutputRequest() if output else ApiGetKernelSessionStatusRequest()
+              r.user_name,r.kernel_slug,r.version_label=*target.split('/'),'v1'
+              with api.build_kaggle_client() as c:
+                  svc=c.kernels.kernels_api_client
+                  if not output:return svc.get_kernel_session_status(r).status.name
+                  raw=svc.list_kernel_session_output(r).log or ''
+              try:events=json.loads(raw)
+              except ValueError:events=None
+              if isinstance(events,list):raw=''.join(str(x.get('data','')) for x in events if isinstance(x,dict) and x.get('stream_name')=='stdout')
+              return raw.splitlines()
+          for _ in range(56):
+              time.sleep(20)
+              status=read_exact()
+              print('native_v1='+status,flush=True)
+              if status=='COMPLETE':
+                  lines=read_exact(True);tag='NTL78_RESULT'
+                  obj,=[json.loads(x[len(tag)+1:]) for x in lines if x.startswith(tag+' ')]
+                  assert set(obj)=={'status','strict','filters','source_candidate_rows','panels','elapsed_sec'} and obj['status']=='complete'
+                  assert set(obj['panels'])=={'claude5','openai5','gemini4','gemini3738','glm2'}
+                  assert set(obj['filters'])=={'valid_source','valid_prompt','single_origin','known_license','all_four'}
+                  assert all(type(v) is int and v>=0 for v in obj['filters'].values())
+                  assert all(type(obj[k]) is int and obj[k]>=0 for k in ['strict','source_candidate_rows'])
+                  assert isinstance(obj['elapsed_sec'],(int,float)) and math.isfinite(obj['elapsed_sec']) and obj['elapsed_sec']>=0
+                  for x in obj['panels'].values():
+                      assert set(x)=={'declared_groups','declared_sources','exact_groups','exact_sources','exact_sources_ge30','exact_top_counts','ready_possible'}
+                      assert all(type(x[k]) is int and x[k]>=0 for k in ['declared_groups','declared_sources','exact_groups','exact_sources','exact_sources_ge30'])
+                      assert len(x['exact_top_counts'])<=10 and all(type(y) is int and y>=0 for y in x['exact_top_counts'])
+                      assert x['exact_groups']<=x['declared_groups'] and x['exact_sources']<=x['declared_sources']
+                      assert type(x['ready_possible']) is bool and x['ready_possible']==(x['exact_sources_ge30']>=2)
+                  print(tag+' '+json.dumps(obj,allow_nan=False),flush=True);break
+              if status in ('ERROR','FAILED','CANCELED','CANCELLED'):
+                  print('native_failed_stop_no_resave',flush=True);raise SystemExit(1)
+          else:raise SystemExit('readback time budget reached')
+          PY
+          python -m py_compile audit.py launch.py
+      - name: Install pinned trusted client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Fresh native census and free budget then one private CPU audit
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          umask 077
+          python -u launch.py
