@@ -22,7 +22,7 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 six
           python3 -u - <<'PY'
           import json, os, re, time
           from pathlib import Path
