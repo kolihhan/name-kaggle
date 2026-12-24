@@ -22,18 +22,18 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          python -m pip install -q kaggle==2.2.5 six
-          python - <<'PY'
-          import json, os, time
+          python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+          python3 -u - <<'PY'
+          import json, os, re, time
           from pathlib import Path
-          from kaggle.api.kaggle_api_extended import KaggleApi
-          from kagglesdk.kernels.types.kernels_api_service import ApiSaveKernelRequest
-          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest, ApiSaveKernelRequest, KernelExecutionType
+          
 
-          api = KaggleApi(); api.authenticate()
+          
           target = 'kolihhan/ntl80-claude5-5fold-20261224'
           q = api.quota_view().gpu_quota
-          rem = q.time_remaining.total_seconds() / 60.0
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
           print('prelaunch_remaining_min=', round(rem, 3), flush=True)
           assert q.is_pay_to_scale_enabled is False
           assert q.time_reserved.total_seconds() == 0
@@ -427,39 +427,29 @@ jobs:
               req.model_data_sources = ['qwen-lm/qwen-3/transformers/4b-base/1']
               resp = c.kernels.kernels_api_client.save_kernel(req)
               assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
-              ver = resp.version_number
-              actual_ref = resp.ref.lstrip('/') if getattr(resp, 'ref', None) else target
+              meta = json.loads(resp.to_json())
+              ver = str(meta.get('versionNumber', 1))
+              actual_ref = str(meta.get('ref') or target).strip().lower()
+              actual_ref = re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/', '', actual_ref).strip('/')
+              if '/' not in actual_ref: actual_ref = 'kolihhan/' + actual_ref
               print(f'launched ref={actual_ref} version={ver} gpu=true cap=5400s', flush=True)
-              owner, slug = actual_ref.split('/', 1)
-              for _ in range(140):
-                  time.sleep(45)
-                  st_obj = api.kernels_status(actual_ref)
-                  st = str(getattr(st_obj, 'status', st_obj)).split('.')[-1].upper()
-                  print(f'native_v{ver}={st}', flush=True)
-                  if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED'):
-                      out = api.kernels_output(actual_ref, path='/tmp/ntl80_out')
-                      break
-              else:
-                  raise SystemExit('timeout')
-              log_files = list(Path('/tmp/ntl80_out').rglob('*.log'))
-              lines = []
-              for lf in log_files:
-                  txt = lf.read_text(errors='ignore')
-                  try:
-                      ev = json.loads(txt)
-                      if isinstance(ev, list):
-                          txt = ''.join(x.get('data', '') for x in ev if isinstance(x, dict))
-                  except Exception:
-                      pass
-                  lines.extend(txt.splitlines())
-              for ln in lines:
-                  if 'NTL80_' in ln:
-                      print(ln, flush=True)
-              if st != 'COMPLETE':
-                  print('--- TAIL ---', flush=True)
-                  for ln in lines[-35:]:
-                      print(ln, flush=True)
-                  raise SystemExit(1)
+          for _ in range(140):
+              time.sleep(45)
+              r = ApiGetKernelSessionStatusRequest(); r.user_name, r.kernel_slug, r.version_label = *actual_ref.split('/'), f'v{ver}'
+              with api.build_kaggle_client() as c: st = c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
+              print(f'native_v{ver}={st}', flush=True)
+              if st in ('COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'):
+                  ro = ApiListKernelSessionOutputRequest(); ro.user_name, ro.kernel_slug, ro.version_label = *actual_ref.split('/'), f'v{ver}'
+                  with api.build_kaggle_client() as c: raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
+                  try: ev = json.loads(raw); lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
+                  except ValueError: lines = raw.splitlines()
+                  for ln in lines:
+                      if ln.startswith('NTL80_'): print(ln, flush=True)
+                  if st != 'COMPLETE':
+                      for ln in lines[-35:]: print(ln, flush=True)
+                      raise SystemExit(1)
+                  break
+          else: raise SystemExit('timeout')
           q2 = api.quota_view().gpu_quota
-          print('post_remaining_min=', round(q2.time_remaining.total_seconds() / 60.0, 3), flush=True)
+          print('post_remaining_min=', round((q2.total_time_allowed - q2.time_used).total_seconds()/60.0, 3), flush=True)
           PY
