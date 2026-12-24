@@ -1,0 +1,133 @@
+name: NTL77 Sibling Panel Audit & NTL76 Readback
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl77-sibling-panel-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install pinned kaggle client
+        run: python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Recover NTL76 log and run 0-GPU sibling panel audit
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > audit.py <<'PY'
+          import hashlib, json, re, time
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          START = time.monotonic()
+          ROOT = Path('/kaggle/input')
+          POOL_SHA = 'f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607'
+          def sha256(p):
+              with p.open('rb') as f: return hashlib.file_digest(f, 'sha256').hexdigest()
+          def emit(t, d): print(t + ' ' + json.dumps(d, allow_nan=False), flush=True)
+          def bflag(df, c):
+              if c not in df.columns: return np.zeros(len(df), dtype=bool)
+              s = df[c]
+              return s.fillna(False).to_numpy(dtype=bool) if pd.api.types.is_bool_dtype(s) else s.fillna(0).astype(str).str.lower().isin({'1','true','yes','t'}).to_numpy(dtype=bool)
+          pp, = [p for p in ROOT.rglob('ntl_open_pool.parquet') if p.is_file()]
+          assert sha256(pp) == POOL_SHA
+          df = pd.read_parquet(pp)
+          w = pd.to_numeric(df['w'], errors='coerce').fillna(0.0).to_numpy(dtype=np.float64)
+          ms = (~bflag(df,'flag_near_train_prompt')) & (~bflag(df,'flag_train_prompt_regen')) & (~bflag(df,'flag_kb_proxy')) & (~bflag(df,'flag_kb_proxy_after_ruling')) & (~bflag(df,'flag_gemini37_routing_risk')) & (w > 0) & df['prompt_canon'].notna().to_numpy()
+          clean = df.loc[ms, ['model', 'prompt_canon', 'w']].copy()
+          clean['prompt_canon'] = clean['prompt_canon'].astype(str).str.strip()
+          clean = clean[clean['prompt_canon'].str.len() > 0]
+          fams = {
+              'claude5': ['claude-fable-5','claude-opus-4-6','claude-opus-4-8','claude-opus-5','claude-sonnet-5'],
+              'openai5': ['gpt-5.5','gpt-5.6-luna','gpt-5.6-sol','gpt-5.6-terra','gpt-6-astra'],
+              'gemini4': ['gemini-3.1-pro-preview','gemini-3.6-flash','gemini-3.7-flash','gemini-3.8-flash'],
+              'gemini3738': ['gemini-3.7-flash','gemini-3.8-flash'],
+              'glm2': ['glm-5.3','glm-5.3-flash'],
+          }
+          out = {}
+          for name, members in fams.items():
+              sub = clean[clean['model'].isin(members)]
+              grp = sub.groupby('prompt_canon')['model'].nunique()
+              out[name] = {
+                  'rows': int(len(sub)),
+                  'prompts_total': int(len(grp)),
+                  'prompts_ge2': int((grp >= 2).sum()),
+                  'prompts_ge3': int((grp >= 3).sum()),
+                  'prompts_ge4': int((grp >= 4).sum()),
+                  'prompts_all': int((grp == len(members)).sum()),
+              }
+          emit('NTL77_SIBLING_PANELS', out)
+          emit('NTL77_RESULT', {'status': 'complete', 'strict_with_prompt': int(len(clean)), 'elapsed_sec': round(time.monotonic()-START, 2)})
+          PY
+          python3 -m py_compile audit.py
+          python3 -u - <<'PY'
+          import json, re, time
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest, ApiListKernelSessionOutputRequest, ApiSaveKernelRequest, KernelExecutionType
+
+          # 1) Best-effort readback of NTL76
+          try:
+              res = api.kernels_list_with_response(mine=True, search='ntl76', page_size=20)
+              refs = []
+              for k in (res.kernels or []):
+                  d = json.loads(k.to_json())
+                  ref = str(d.get('ref') or '').strip().lower()
+                  ref = re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/', '', ref).strip('/')
+                  refs.append((ref, d.get('title')))
+              print('NTL76_FOUND', json.dumps(refs), flush=True)
+              for ref, _ in refs:
+                  if '/' in ref:
+                      ro = ApiListKernelSessionOutputRequest()
+                      ro.user_name, ro.kernel_slug, ro.version_label = *ref.split('/'), 'v1'
+                      with api.build_kaggle_client() as c:
+                          raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
+                      try:
+                          ev = json.loads(raw)
+                          lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
+                      except ValueError:
+                          lines = raw.splitlines()
+                      for ln in lines:
+                          if ln.startswith('NTL76_'): print('RECOVERED ' + ln, flush=True)
+                      print('RECOVERED_TAIL', json.dumps(lines[-10:]), flush=True)
+          except Exception as e:
+              print('NTL76_READBACK_ERR', type(e).__name__, str(e)[:200], flush=True)
+
+          # 2) Run 0-GPU sibling panel audit
+          target = 'kolihhan/ntl77-sibling-panel-audit-20261224'
+          code = Path('audit.py').read_text()
+          req = ApiSaveKernelRequest()
+          req.slug = target; req.new_title = 'NTL77 Sibling Panel Audit 20261224'
+          req.text = json.dumps({'cells': [{'cell_type':'code','execution_count':None,'metadata':{},'outputs':[],'source':code}], 'metadata': {'kernelspec':{'display_name':'Python 3','language':'python','name':'python3'}}, 'nbformat':4,'nbformat_minor':4})
+          req.language='python'; req.kernel_type='notebook'; req.enable_gpu=False; req.enable_tpu=False; req.enable_internet=False; req.is_private=True
+          req.session_timeout_seconds=900; req.kernel_execution_type=KernelExecutionType.SAVE_AND_RUN_ALL
+          req.competition_data_sources=['name-that-llm']; req.dataset_data_sources=['crtproduction/name-that-llm-open-pool']; req.kernel_data_sources=[]; req.model_data_sources=[]
+          with api.build_kaggle_client() as c: resp = c.kernels.kernels_api_client.save_kernel(req)
+          assert not resp.error and not resp.invalid_competition_sources, f'save_rejected: {resp.error}'
+          ver = str(json.loads(resp.to_json()).get('versionNumber', 1))
+          print(f'launched version={ver} gpu=false', flush=True)
+          for _ in range(40):
+              time.sleep(20)
+              r = ApiGetKernelSessionStatusRequest(); r.user_name, r.kernel_slug, r.version_label = *target.split('/'), f'v{ver}'
+              with api.build_kaggle_client() as c: st = c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
+              print(f'native_v{ver}={st}', flush=True)
+              if st in ('COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'):
+                  ro = ApiListKernelSessionOutputRequest(); ro.user_name, ro.kernel_slug, ro.version_label = *target.split('/'), f'v{ver}'
+                  with api.build_kaggle_client() as c: raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
+                  try: ev = json.loads(raw); lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
+                  except ValueError: lines = raw.splitlines()
+                  for ln in lines:
+                      if ln.startswith('NTL77_'): print(ln, flush=True)
+                  if st != 'COMPLETE':
+                      for ln in lines[-30:]: print(ln, flush=True)
+                      raise SystemExit(1)
+                  break
+          else: raise SystemExit('timeout')
+          PY
