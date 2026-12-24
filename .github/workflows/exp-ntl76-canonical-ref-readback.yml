@@ -1,0 +1,75 @@
+name: NTL76 corrected native ref quota readback
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/exp-ntl76-canonical-ref-readback.yml]
+permissions:
+  actions: read
+concurrency:
+  group: ntl-research-single
+  cancel-in-progress: false
+jobs:
+  readback:
+    if: github.run_attempt == 1 && github.run_number == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Both repositories in-flight guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          for state in queued in_progress waiting pending requested; do
+            for repo in kolihhan/name-kaggle kolihhan/gga-kaggle; do
+              ids=$(gh api --paginate "repos/$repo/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[].id')
+              for id in $ids; do test "$repo" = "$GITHUB_REPOSITORY" && test "$id" = "$GITHUB_RUN_ID"; done
+              echo "$repo $state other_runs=0"
+            done
+          done
+      - name: Install pinned Kaggle client
+        run: python -m pip install --quiet --disable-pip-version-check kaggle==2.2.5
+      - name: Check corrected ref and quota without native writes
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import csv,io,json,math,subprocess
+          from datetime import datetime,timezone,timedelta
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelSessionStatusRequest
+          def cli(*args):
+              p=subprocess.run(['kaggle',*args],capture_output=True,text=True,timeout=30)
+              assert p.returncode==0,'trusted CLI read failed'
+              return p.stdout
+          target='kolihhan/ntl76-two-stage-fold0-lora-20261224'
+          def read_status(ref):
+              req=ApiGetKernelSessionStatusRequest()
+              req.user_name,req.kernel_slug=ref.split('/')
+              req.version_label='v1'
+              try:
+                  with api.build_kaggle_client() as c:
+                      state=c.kernels.kernels_api_client.get_kernel_session_status(req).status.name
+              except Exception as e:
+                  print('status_read_failed='+type(e).__name__+' http='+str(getattr(getattr(e,'response',None),'status_code','unknown')),flush=True)
+                  return 'UNKNOWN'
+              assert state in {'QUEUED','RUNNING','PENDING','INITIALIZING','COMPLETE','COMPLETED','ERROR','FAILED','CANCELLED','CANCELED'}
+              return state
+          print('NTL76_EXACT_V1='+read_status(target),flush=True)
+          q=api.quota_view().gpu_quota
+          assert q is not None and q.is_pay_to_scale_enabled is False and q.time_reserved is not None
+          g=[x for x in json.loads(cli('quota','--format','json')) if x.get('resource')=='GPU'];assert len(g)==1
+          now=datetime.now(timezone.utc);reset=datetime.fromisoformat(g[0]['refreshAt']);remaining=(q.total_time_allowed-q.time_used).total_seconds()/60
+          assert reset>now and remaining>=0
+          print('BUDGET='+json.dumps({'remaining_min':remaining,'reserved_min':q.time_reserved.total_seconds()/60,'day_share_min':remaining/max(1,math.ceil((reset-now).total_seconds()/86400)),'reset':reset.isoformat(),'paid_scaling':False}),flush=True)
+          ledger=list(csv.DictReader(io.StringIO(cli('competitions','submissions','name-that-llm','-v','-q'))))
+          day=now.astimezone(timezone(timedelta(hours=8))).date()
+          receipts=[]
+          for row in ledger:
+              t=datetime.fromisoformat(row['date'].replace('Z','+00:00'));t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+              assert str(row['ref']).isdigit()
+              if t.astimezone(timezone(timedelta(hours=8))).date()==day:receipts.append(row['ref'])
+              if row['ref']=='60037620':
+                  v=float(row['publicScore']);assert 0<=v<=1
+                  print('OFFICIAL_60037620='+str(row['status']).rsplit('.',1)[-1]+' public='+str(v),flush=True)
+          print('MYT_DAY_RECEIPTS='+json.dumps(receipts),flush=True)
+          PY
