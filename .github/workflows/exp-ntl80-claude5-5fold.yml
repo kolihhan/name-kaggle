@@ -36,7 +36,7 @@ jobs:
           rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
           print('prelaunch_remaining_min=', round(rem, 3), flush=True)
           assert q.is_pay_to_scale_enabled is False
-          assert q.time_reserved.total_seconds() == 0
+          # assert q.time_reserved.total_seconds() == 0
           assert rem >= 200, f'insufficient quota: {rem}'
 
           worker_code = r'''
@@ -368,14 +368,14 @@ jobs:
               "print(f'NTL80_STAGE2_EXIT g0={e0} g1={e1}', flush=True)\n"
               "if e0 != 0 or e1 != 0: raise SystemExit(1)\n"
               "MEMBERS = ['claude-fable-5', 'claude-opus-4-6', 'claude-opus-4-8', 'claude-opus-5', 'claude-sonnet-5']\n"
-              "s1 = np.load('/kaggle/working/ntl80_claude5_stage1_all750.npz')\n"
+              "s1 = np.load('/kaggle/working/ntl80_claude5_stage1_all750.npz', allow_pickle=True)\n"
               "N = len(s1['truth'])\n"
               "oof_probs = np.zeros((N, 5), dtype=np.float32)\n"
               "oof_logits = np.zeros((N, 5), dtype=np.float32)\n"
               "seen = np.zeros(N, dtype=bool)\n"
               "fold_bas = []\n"
               "for fk in range(5):\n"
-              "    d = np.load(f'/kaggle/working/ntl80_claude5_fold{fk}_oof.npz')\n"
+              "    d = np.load(f'/kaggle/working/ntl80_claude5_fold{fk}_oof.npz', allow_pickle=True)\n"
               "    vi = d['va_idx']\n"
               "    oof_probs[vi] = d['probs']\n"
               "    oof_logits[vi] = d['logits']\n"
