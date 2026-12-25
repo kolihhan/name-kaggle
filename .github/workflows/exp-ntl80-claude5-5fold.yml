@@ -10,7 +10,7 @@ concurrency:
 jobs:
   claude5_5fold:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 160
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -419,7 +419,7 @@ jobs:
               req.enable_tpu = False
               req.enable_internet = False
               req.is_private = True
-              req.session_timeout_seconds = 5400
+              req.session_timeout_seconds = 7200
               req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
               req.competition_data_sources = ['name-that-llm']
               req.dataset_data_sources = ['crtproduction/name-that-llm-open-pool']
@@ -432,13 +432,13 @@ jobs:
               actual_ref = str(meta.get('ref') or target).strip().lower()
               actual_ref = re.sub(r'^(?:https://(?:www\.)?kaggle\.com)?/?code/', '', actual_ref).strip('/')
               if '/' not in actual_ref: actual_ref = 'kolihhan/' + actual_ref
-              print(f'launched ref={actual_ref} version={ver} gpu=true cap=5400s', flush=True)
-          for _ in range(140):
+              print(f'launched ref={actual_ref} version={ver} gpu=true cap=7200s', flush=True)
+          for _ in range(180):
               time.sleep(45)
               r = ApiGetKernelSessionStatusRequest(); r.user_name, r.kernel_slug, r.version_label = *actual_ref.split('/'), f'v{ver}'
               with api.build_kaggle_client() as c: st = c.kernels.kernels_api_client.get_kernel_session_status(r).status.name
               print(f'native_v{ver}={st}', flush=True)
-              if st in ('COMPLETE','ERROR','FAILED','CANCELED','CANCELLED'):
+              if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'CANCEL_ACKNOWLEDGED'):
                   ro = ApiListKernelSessionOutputRequest(); ro.user_name, ro.kernel_slug, ro.version_label = *actual_ref.split('/'), f'v{ver}'
                   with api.build_kaggle_client() as c: raw = c.kernels.kernels_api_client.list_kernel_session_output(ro).log or ''
                   try: ev = json.loads(raw); lines = ''.join(str(x.get('data','')) for x in ev if isinstance(x, dict)).splitlines() if isinstance(ev, list) else raw.splitlines()
