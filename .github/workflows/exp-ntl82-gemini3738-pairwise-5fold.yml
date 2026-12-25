@@ -1,0 +1,499 @@
+name: NTL82 Gemini-3738 Pairwise 5-Fold Production GPU
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/exp-ntl82-gemini3738-pairwise-5fold.yml']
+concurrency:
+  group: ntl-research-ntl82
+  cancel-in-progress: false
+jobs:
+  gemini3738_5fold:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Launch dual-T4 NTL82 Gemini-3738 Pairwise 5-Fold production run and readback
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check kaggle==2.2.5 six
+          python3 - <<'PY'
+          import json, os, time
+          from pathlib import Path
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+          )
+          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+          target = 'kolihhan/ntl82-gemini3738-pairwise-5fold-20261225'
+          q = api.quota_view().gpu_quota
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
+          print('prelaunch_remaining_min=', round(rem, 3), flush=True)
+          assert q.is_pay_to_scale_enabled is False
+          assert rem >= 200, f'insufficient quota: {rem}'
+
+          worker_code = r'''
+          import gc, hashlib, json, math, os, re, sys, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import torch
+          import torch.nn as nn
+          import torch.nn.functional as F
+          from sklearn.metrics import balanced_accuracy_score, log_loss
+          from sklearn.model_selection import GroupKFold
+          from transformers import AutoModel, AutoTokenizer, get_cosine_schedule_with_warmup
+
+          MODE = sys.argv[1]  # 'stage1' or 'stage2'
+          FOLD_ARG = sys.argv[2] if len(sys.argv) > 2 else ''
+          MEMBERS = ['gemini-3.7-flash', 'gemini-3.8-flash']
+          N_CLS = 2
+          LBL2ID = {m: i for i, m in enumerate(MEMBERS)}
+          ROOT = Path('/kaggle/input')
+          WORK = Path('/kaggle/working')
+          HALF_LEN, BS, ACCUM1, ACCUM2, MAX_PAIRS, S2_EPOCHS = 250, 4, 8, 4, 4000, 4
+          SHARDS = [
+              '4c807e2503d68ae373d508689d00a41f4b33f33c2536da97ab81a20caddc1241',
+              'f4707585548b2fc75a6b1d732e8465c62040a8699903c32850781beeb9b27826',
+              'c7b1aa8fb672de2e00423c99876926022e50b18d4f0d140670788510a27f9965',
+          ]
+          TOK_SHA = '5a7303fcb1a27ede63134a2cbd61d5282c247ca6d769ce4746d4ffa124aedd63'
+          TRAIN_SHA = '40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707'
+          POOL_SHA = 'f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607'
+          SPLIT_SHA = 'bf6f47bfaeebdf817a1f7972b54deabbe5e54fb087c77753b6361970d0c9ee0d'
+          START = time.monotonic()
+
+          def sha256(p):
+              h = hashlib.sha256()
+              with open(p, 'rb') as f:
+                  for b in iter(lambda: f.read(1 << 20), b''):
+                      h.update(b)
+              return h.hexdigest()
+
+          def nhash(s):
+              return hashlib.sha1(re.sub(r'\s+', ' ', str(s).strip()).encode('utf-8', 'ignore')).hexdigest()
+
+          class PlainLoRALinear(nn.Module):
+              def __init__(self, base_linear: nn.Linear, r: int = 16, alpha: float = 32.0, drop: float = 0.05):
+                  super().__init__()
+                  self.base = base_linear
+                  for p in self.base.parameters():
+                      p.requires_grad = False
+                  in_f, out_f = base_linear.in_features, base_linear.out_features
+                  self.scale = alpha / r
+                  self.drop = nn.Dropout(drop)
+                  dev = base_linear.weight.device
+                  self.A = nn.Parameter(torch.empty(r, in_f, dtype=torch.float32, device=dev))
+                  self.B = nn.Parameter(torch.zeros(out_f, r, dtype=torch.float32, device=dev))
+                  nn.init.kaiming_uniform_(self.A, a=math.sqrt(5))
+              def forward(self, x):
+                  out = self.base(x)
+                  delta = (self.drop(x.float()) @ self.A.t()) @ self.B.t()
+                  return out + (delta * self.scale).to(out.dtype)
+
+          def inject_lora(base, n_layers=18):
+              targets = {'q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj'}
+              params = []
+              for i in range(n_layers):
+                  layer = base.layers[i]
+                  for sub_name in ('self_attn', 'mlp'):
+                      sub = getattr(layer, sub_name)
+                      for attr in list(targets):
+                          if hasattr(sub, attr):
+                              orig = getattr(sub, attr)
+                              if isinstance(orig, nn.Linear):
+                                  wrapped = PlainLoRALinear(orig)
+                                  setattr(sub, attr, wrapped)
+                                  params.extend([wrapped.A, wrapped.B])
+              return params
+
+          def get_adapter_state(base, head, n_layers=18):
+              sd = {'head.weight': head.weight.detach().cpu().to(torch.float16),
+                    'head.bias': head.bias.detach().cpu().to(torch.float16)}
+              for i in range(n_layers):
+                  layer = base.layers[i]
+                  for sub_name in ('self_attn', 'mlp'):
+                      sub = getattr(layer, sub_name)
+                      for attr in ('q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj'):
+                          mod = getattr(sub, attr, None)
+                          if isinstance(mod, PlainLoRALinear):
+                              sd[f'L{i}.{sub_name}.{attr}.A'] = mod.A.detach().cpu().to(torch.float16)
+                              sd[f'L{i}.{sub_name}.{attr}.B'] = mod.B.detach().cpu().to(torch.float16)
+              return sd
+
+          def load_adapter_state(base, head, sd, n_layers=18):
+              dev = head.weight.device
+              with torch.no_grad():
+                  head.weight.copy_(sd['head.weight'].to(device=dev, dtype=torch.float32))
+                  head.bias.copy_(sd['head.bias'].to(device=dev, dtype=torch.float32))
+                  for i in range(n_layers):
+                      layer = base.layers[i]
+                      for sub_name in ('self_attn', 'mlp'):
+                          sub = getattr(layer, sub_name)
+                          for attr in ('q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj'):
+                              mod = getattr(sub, attr, None)
+                              if isinstance(mod, PlainLoRALinear):
+                                  mod.A.copy_(sd[f'L{i}.{sub_name}.{attr}.A'].to(device=dev, dtype=torch.float32))
+                                  mod.B.copy_(sd[f'L{i}.{sub_name}.{attr}.B'].to(device=dev, dtype=torch.float32))
+
+          def make_batch(ids_list, pad_id, y_arr=None):
+              ml = max(len(x) for x in ids_list)
+              inp = torch.full((len(ids_list), ml), pad_id, dtype=torch.long, device='cuda:0')
+              msk = torch.zeros((len(ids_list), ml), dtype=torch.long, device='cuda:0')
+              for i, x in enumerate(ids_list):
+                  inp[i, :len(x)] = torch.tensor(x, dtype=torch.long, device='cuda:0')
+                  msk[i, :len(x)] = 1
+              if y_arr is None:
+                  return inp, msk
+              return inp, msk, torch.tensor(y_arr, dtype=torch.long, device='cuda:0')
+
+          def forward_logits(base, head, inp, msk):
+              hs = base(input_ids=inp, attention_mask=msk, use_cache=False).last_hidden_state.float()
+              m = msk.unsqueeze(-1).float()
+              pooled = (hs * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+              return head(pooled)
+
+          def build_pair_seqs(pairs_t0_t1, tok, pre_a, sep_b):
+              t0_ids = tok([p[0] for p in pairs_t0_t1], truncation=True, max_length=HALF_LEN, add_special_tokens=False)['input_ids']
+              t1_ids = tok([p[1] for p in pairs_t0_t1], truncation=True, max_length=HALF_LEN, add_special_tokens=False)['input_ids']
+              seqs, ys = [], []
+              for a, b in zip(t0_ids, t1_ids):
+                  seqs.append(pre_a + a + sep_b + b); ys.append(0)
+                  seqs.append(pre_a + b + sep_b + a); ys.append(1)
+              return seqs, np.array(ys, dtype=np.int64)
+
+          @torch.no_grad()
+          def eval_pairs(base, head, va_seqs, pad_id):
+              base.eval(); head.eval()
+              logits_list = []
+              for i in range(0, len(va_seqs), BS * 2):
+                  inp, msk = make_batch(va_seqs[i:i + BS * 2], pad_id)
+                  logits_list.append(forward_logits(base, head, inp, msk).cpu().numpy())
+              logits = np.concatenate(logits_list, axis=0)
+              ex = np.exp(logits - logits.max(axis=1, keepdims=True))
+              probs = ex / ex.sum(axis=1, keepdims=True)
+              p_ab = probs[0::2, 0]
+              p_ba = probs[1::2, 1]
+              p_sym = 0.5 * (p_ab + p_ba)
+              yt = np.concatenate([np.zeros(len(p_sym), dtype=np.int64), np.ones(len(p_sym), dtype=np.int64)])
+              row_probs = np.concatenate([
+                  np.stack([p_sym, 1.0 - p_sym], axis=1),
+                  np.stack([1.0 - p_sym, p_sym], axis=1),
+              ], axis=0)
+              pred = row_probs.argmax(axis=1)
+              ba = float(balanced_accuracy_score(yt, pred))
+              nll = float(log_loss(yt, np.clip(row_probs, 1e-7, 1.0), labels=[0, 1]))
+              return p_sym.astype(np.float32), {'ba': round(ba, 5), 'nll': round(nll, 5),
+                                                'raw_ab': round(float((p_ab >= 0.5).mean()), 4),
+                                                'raw_ba': round(float((p_ba >= 0.5).mean()), 4)}
+
+          def train_epoch(base, head, all_params, opt, sched, seqs, y_arr, accum, pad_id, rng):
+              base.train(); head.train()
+              order = rng.permutation(len(seqs))
+              opt.zero_grad(set_to_none=True)
+              upd = skips = 0
+              loss_sum = 0.0
+              n_batches = math.ceil(len(order) / BS)
+              for g in range(0, n_batches, accum):
+                  gb = [order[(g + k) * BS:(g + k + 1) * BS] for k in range(accum) if (g + k) * BS < len(order)]
+                  gn = sum(len(b) for b in gb)
+                  g_loss = 0.0
+                  for b in gb:
+                      inp, msk, yb = make_batch([seqs[j] for j in b], pad_id, y_arr[b])
+                      logits = forward_logits(base, head, inp, msk)
+                      loss = F.cross_entropy(logits, yb, reduction='sum') / gn
+                      loss.backward()
+                      g_loss += float(loss.detach().item())
+                  ok_g = all(p.grad is not None and torch.isfinite(p.grad).all() for p in all_params)
+                  if ok_g:
+                      torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+                      opt.step()
+                      sched.step()
+                      upd += 1
+                      loss_sum += g_loss
+                  else:
+                      skips += 1
+                  opt.zero_grad(set_to_none=True)
+              return upd, skips, round(loss_sum / max(1, upd), 4)
+
+          def load_backbone(mroot):
+              base = AutoModel.from_pretrained(mroot, torch_dtype=torch.float16, device_map={'': 0})
+              for p in base.parameters():
+                  p.requires_grad = False
+              base.layers = nn.ModuleList(list(base.layers)[:18])
+              base.norm = nn.Identity()
+              base.config.num_hidden_layers = 18
+              base.config.use_cache = False
+              base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+              base.enable_input_require_grads()
+              lora_params = inject_lora(base, 18)
+              head = nn.Linear(base.config.hidden_size, N_CLS, dtype=torch.float32, device='cuda:0')
+              return base, head, lora_params
+
+          def extract_official_records(tr_df, folds):
+              sub = tr_df.loc[tr_df.model.isin(LBL2ID)].copy()
+              sub['fold'] = folds[tr_df.model.isin(LBL2ID).to_numpy()]
+              recs = []
+              for pid, g in sub.groupby('prompt_id', sort=True):
+                  m_text = dict(zip(g.model, g.text.fillna('')))
+                  m_id = dict(zip(g.model, g.id.astype(str)))
+                  if MEMBERS[0] in m_text and MEMBERS[1] in m_text:
+                      recs.append((str(pid), m_id[MEMBERS[0]], m_id[MEMBERS[1]],
+                                   int(g['fold'].iloc[0]), m_text[MEMBERS[0]], m_text[MEMBERS[1]]))
+              return recs
+
+          def main():
+              torch.manual_seed(42); torch.cuda.manual_seed_all(42)
+              tp = [p for p in ROOT.rglob('train.csv') if p.is_file()][0]
+              mroot = [p.parent for p in ROOT.rglob('model-00001-of-00003.safetensors') if p.is_file()][0]
+              if MODE == 'stage1':
+                  assert sha256(tp) == TRAIN_SHA
+                  for i, sv in enumerate(SHARDS, 1):
+                      assert sha256(mroot / f'model-{i:05d}-of-00003.safetensors') == sv
+                  assert sha256(mroot / 'tokenizer_config.json') == TOK_SHA
+
+              tr_df = pd.read_csv(tp).sort_values('id').reset_index(drop=True)
+              folds = np.full(len(tr_df), -1)
+              for i, (_, b) in enumerate(GroupKFold(5).split(tr_df, tr_df.model, tr_df.prompt_id)):
+                  folds[b] = i
+              assert hashlib.sha256(
+                  '\n'.join(f'{r.id},{r.prompt_id},{r.model},{i}' for r, i in zip(tr_df.itertuples(), folds)).encode()
+              ).hexdigest() == SPLIT_SHA
+
+              tok = AutoTokenizer.from_pretrained(mroot)
+              tok.padding_side = 'right'
+              if tok.pad_token_id is None:
+                  tok.pad_token = tok.eos_token
+              pad_id = tok.pad_token_id
+              pre_a = tok.encode('[Response A]\n', add_special_tokens=False)
+              sep_b = tok.encode('\n\n[Response B]\n', add_special_tokens=False)
+
+              recs = extract_official_records(tr_df, folds)
+              rec_folds = np.array([r[3] for r in recs], dtype=np.int64)
+              all_off_pairs = [(r[4], r[5]) for r in recs]
+              all_off_seqs, all_off_y = build_pair_seqs(all_off_pairs, tok, pre_a, sep_b)
+
+              base, head, lora_params = load_backbone(mroot)
+              all_params = lora_params + list(head.parameters())
+
+              if MODE == 'stage1':
+                  pp = [p for p in ROOT.rglob('ntl_open_pool.parquet') if p.is_file()][0]
+                  assert sha256(pp) == POOL_SHA
+                  tr_hashes = set(tr_df.text.fillna('').map(nhash))
+                  pool = pd.read_parquet(pp)
+                  ms = pool.model.isin(LBL2ID) & pool.text.notna() & pool.prompt_canon.notna()
+                  for col in ('flag_near_train_prompt', 'flag_train_prompt_regen', 'flag_kb_proxy',
+                              'flag_kb_proxy_after_ruling', 'flag_gemini37_routing_risk'):
+                      if col in pool.columns:
+                          ms &= ~pool[col].fillna(False).astype(bool)
+                  sub = pool.loc[ms, ['model', 'text', 'prompt_canon', 'w']].copy()
+                  sub = sub.loc[sub['w'].fillna(0) > 0]
+                  sub['pc'] = sub['prompt_canon'].astype(str).str.strip()
+                  sub = sub.loc[sub['pc'].str.len() > 0]
+                  sub = sub.loc[~sub['text'].map(nhash).isin(tr_hashes)]
+                  sub = sub.sort_values('w', ascending=False).drop_duplicates(['pc', 'model'], keep='first')
+                  p_stats = sub.groupby('pc').agg(n=('model', 'nunique'), wm=('w', 'mean')).reset_index()
+                  p_stats = p_stats.loc[p_stats['n'] == 2].sort_values(['wm', 'pc'], ascending=[False, True]).head(MAX_PAIRS)
+                  sub = sub.loc[sub['pc'].isin(set(p_stats['pc']))]
+                  s1_pairs = []
+                  for pc, g in sub.groupby('pc', sort=False):
+                      m_map = dict(zip(g.model, g.text.fillna('')))
+                      if MEMBERS[0] in m_map and MEMBERS[1] in m_map:
+                          s1_pairs.append((m_map[MEMBERS[0]], m_map[MEMBERS[1]]))
+                  s1_seqs, s1_y = build_pair_seqs(s1_pairs, tok, pre_a, sep_b)
+                  s1_steps = math.ceil(math.ceil(len(s1_seqs) / BS) / ACCUM1)
+                  opt = torch.optim.AdamW([
+                      {'params': lora_params, 'lr': 2e-4},
+                      {'params': list(head.parameters()), 'lr': 1e-3},
+                  ], weight_decay=0.01)
+                  sched = get_cosine_schedule_with_warmup(opt, max(1, int(0.05 * s1_steps)), s1_steps)
+                  rng = np.random.default_rng(42)
+                  upd, skips, tloss = train_epoch(base, head, all_params, opt, sched, s1_seqs, s1_y, ACCUM1, pad_id, rng)
+                  s1_p_sym, m1 = eval_pairs(base, head, all_off_seqs, pad_id)
+                  sd = get_adapter_state(base, head, 18)
+                  torch.save({'state_dict': sd, 'classes': MEMBERS, 'half_len': HALF_LEN, 'n_layers': 18,
+                              'lora_r': 16, 'lora_alpha': 32.0, 's1_metrics': m1}, WORK / 'ntl82_gemini3738_stage1.pt')
+                  np.savez_compressed(WORK / 'ntl82_gemini3738_stage1_all150.npz',
+                                      prompt_id=np.array([r[0] for r in recs]),
+                                      id_0=np.array([r[1] for r in recs]),
+                                      id_1=np.array([r[2] for r in recs]),
+                                      fold=rec_folds, p_sym=s1_p_sym)
+                  print('NTL82_STAGE1', json.dumps({
+                      's1_pairs': len(s1_pairs), 'off_pairs': len(recs), 'updates': upd, 'skips': skips,
+                      'train_loss': tloss, 'elapsed_s': round(time.monotonic() - START, 1),
+                      'peak_gb': round(torch.cuda.max_memory_allocated() / 1e9, 2), **m1
+                  }), flush=True)
+                  return
+
+              if MODE == 'stage2':
+                  s1_ckpt = torch.load(WORK / 'ntl82_gemini3738_stage1.pt', map_location='cpu')
+                  s1_sd = s1_ckpt['state_dict']
+                  fold_list = [int(x) for x in FOLD_ARG.split(',')]
+                  for fk in fold_list:
+                      t0 = time.monotonic()
+                      torch.manual_seed(42 + fk); torch.cuda.manual_seed_all(42 + fk)
+                      rng = np.random.default_rng(42 + fk)
+                      load_adapter_state(base, head, s1_sd, 18)
+                      tr_pi = np.flatnonzero(rec_folds != fk)
+                      va_pi = np.flatnonzero(rec_folds == fk)
+                      tr_seqs_f = [all_off_seqs[2 * j + k] for j in tr_pi for k in (0, 1)]
+                      tr_y_f = np.array([all_off_y[2 * j + k] for j in tr_pi for k in (0, 1)], dtype=np.int64)
+                      va_seqs_f = [all_off_seqs[2 * j + k] for j in va_pi for k in (0, 1)]
+                      best_p, best_m = eval_pairs(base, head, va_seqs_f, pad_id)
+                      best_ep = 0
+                      best_key = (round(best_m['ba'], 6), -best_m['nll'])
+                      best_sd = get_adapter_state(base, head, 18)
+                      s2_steps = S2_EPOCHS * math.ceil(math.ceil(len(tr_seqs_f) / BS) / ACCUM2)
+                      opt = torch.optim.AdamW([
+                          {'params': lora_params, 'lr': 5e-5},
+                          {'params': list(head.parameters()), 'lr': 2e-4},
+                      ], weight_decay=0.01)
+                      sched = get_cosine_schedule_with_warmup(opt, max(1, int(0.08 * s2_steps)), s2_steps)
+                      for ep in range(1, S2_EPOCHS + 1):
+                          train_epoch(base, head, all_params, opt, sched, tr_seqs_f, tr_y_f, ACCUM2, pad_id, rng)
+                          p2, m2 = eval_pairs(base, head, va_seqs_f, pad_id)
+                          key = (round(m2['ba'], 6), -m2['nll'])
+                          if key > best_key:
+                              best_key, best_p, best_m, best_ep = key, p2, m2, ep
+                              best_sd = get_adapter_state(base, head, 18)
+                      torch.save({
+                          'state_dict': best_sd, 'classes': MEMBERS, 'fold': fk, 'best_ep': best_ep,
+                          'half_len': HALF_LEN, 'n_layers': 18, 'lora_r': 16, 'lora_alpha': 32.0,
+                          'val_metrics': best_m
+                      }, WORK / f'ntl82_gemini3738_fold{fk}.pt')
+                      np.savez_compressed(WORK / f'ntl82_gemini3738_fold{fk}_oof.npz',
+                                          va_pi=va_pi, p_sym=best_p)
+                      print('NTL82_FOLD', json.dumps({
+                          'fold': fk, 'best_ep': best_ep, 'elapsed_s': round(time.monotonic() - t0, 1), **best_m
+                      }), flush=True)
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except Exception as e:
+                  print('NTL82_ERROR', json.dumps({'mode': MODE, 'folds': FOLD_ARG, 'type': type(e).__name__, 'msg': str(e)}), flush=True)
+                  raise
+          '''
+
+          runner = (
+              "import json, os, subprocess, sys\n"
+              "from pathlib import Path\n"
+              "import numpy as np\n"
+              "from sklearn.metrics import balanced_accuracy_score, log_loss\n"
+              f"Path('/kaggle/working/worker.py').write_text({worker_code!r})\n"
+              "r1 = subprocess.call([sys.executable, '-u', '/kaggle/working/worker.py', 'stage1'], env={**os.environ, 'CUDA_VISIBLE_DEVICES': '0'})\n"
+              "print(f'NTL82_STAGE1_EXIT {r1}', flush=True)\n"
+              "if r1 != 0: raise SystemExit(1)\n"
+              "p0 = subprocess.Popen([sys.executable, '-u', '/kaggle/working/worker.py', 'stage2', '0,1,2'], env={**os.environ, 'CUDA_VISIBLE_DEVICES': '0'})\n"
+              "p1 = subprocess.Popen([sys.executable, '-u', '/kaggle/working/worker.py', 'stage2', '3,4'], env={**os.environ, 'CUDA_VISIBLE_DEVICES': '1'})\n"
+              "e0, e1 = p0.wait(), p1.wait()\n"
+              "print(f'NTL82_STAGE2_EXIT g0={e0} g1={e1}', flush=True)\n"
+              "if e0 != 0 or e1 != 0: raise SystemExit(1)\n"
+              "s1 = np.load('/kaggle/working/ntl82_gemini3738_stage1_all150.npz', allow_pickle=True)\n"
+              "M = len(s1['p_sym'])\n"
+              "oof_p = np.zeros(M, dtype=np.float32)\n"
+              "seen = np.zeros(M, dtype=bool)\n"
+              "fold_bas = []\n"
+              "for fk in range(5):\n"
+              "    d = np.load(f'/kaggle/working/ntl82_gemini3738_fold{fk}_oof.npz', allow_pickle=True)\n"
+              "    vi = d['va_pi']\n"
+              "    oof_p[vi] = d['p_sym']\n"
+              "    seen[vi] = True\n"
+              "    fold_bas.append(float((d['p_sym'] >= 0.5).mean()))\n"
+              "assert seen.all()\n"
+              "def pair_metrics(pv):\n"
+              "    yt = np.concatenate([np.zeros(len(pv), dtype=np.int64), np.ones(len(pv), dtype=np.int64)])\n"
+              "    rp = np.concatenate([np.stack([pv, 1-pv], axis=1), np.stack([1-pv, pv], axis=1)], axis=0)\n"
+              "    return float(balanced_accuracy_score(yt, rp.argmax(axis=1))), float(log_loss(yt, np.clip(rp, 1e-7, 1.0), labels=[0,1]))\n"
+              "oof_ba, oof_nll = pair_metrics(oof_p)\n"
+              "s1_ba, s1_nll = pair_metrics(s1['p_sym'])\n"
+              "np.savez_compressed('/kaggle/working/ntl82_gemini3738_5fold_oof.npz',\n"
+              "    prompt_id=s1['prompt_id'], id_0=s1['id_0'], id_1=s1['id_1'], fold=s1['fold'],\n"
+              "    p_sym=oof_p, s1_p_sym=s1['p_sym'])\n"
+              "summary = {'n_pairs': int(M), 'n_rows': int(2*M), 'oof_ba': round(oof_ba, 5), 'oof_nll': round(oof_nll, 5),\n"
+              "    's1_ba': round(s1_ba, 5), 's1_nll': round(s1_nll, 5),\n"
+              "    'mean_fold_ba': round(float(np.mean(fold_bas)), 5), 'std_fold_ba': round(float(np.std(fold_bas)), 5)}\n"
+              "Path('/kaggle/working/ntl82_gemini3738_summary.json').write_text(json.dumps(summary, indent=2))\n"
+              "arts = {p.name: round(p.stat().st_size / 1e6, 2) for p in sorted(Path('/kaggle/working').glob('ntl82_gemini3738_*'))}\n"
+              "print('NTL82_OOF_SUMMARY', json.dumps(summary), flush=True)\n"
+              "print('NTL82_ARTIFACTS', json.dumps(arts), flush=True)\n"
+          )
+
+          nb = {
+              'cells': [{'cell_type': 'code', 'execution_count': None, 'metadata': {}, 'outputs': [], 'source': runner}],
+              'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'}},
+              'nbformat': 4, 'nbformat_minor': 4,
+          }
+          with api.build_kaggle_client() as c:
+              req = ApiSaveKernelRequest()
+              req.slug = target
+              req.new_title = 'NTL82 Gemini3738 Pairwise 5Fold 20261225'
+              req.text = json.dumps(nb)
+              req.language = 'python'
+              req.kernel_type = 'notebook'
+              req.enable_gpu = True
+              req.machine_shape = 'NvidiaTeslaT4'
+              req.enable_tpu = False
+              req.enable_internet = False
+              req.is_private = True
+              req.session_timeout_seconds = 7200
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.competition_data_sources = ['name-that-llm']
+              req.dataset_data_sources = ['crtproduction/name-that-llm-open-pool']
+              req.kernel_data_sources = []
+              req.model_data_sources = ['qwen-lm/qwen-3/transformers/4b-base/1']
+              resp = c.kernels.kernels_api_client.save_kernel(req)
+              assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
+              meta = json.loads(resp.to_json())
+              ver = meta.get('versionNumber') or resp.version_number
+              actual_ref = (meta.get('ref') or target).lstrip('/')
+              if actual_ref.startswith('code/'):
+                  actual_ref = actual_ref[len('code/'):]
+              print(f'launched ref={actual_ref} version={ver} gpu=true cap=7200s', flush=True)
+              owner, slug = actual_ref.split('/', 1)
+              for _ in range(180):
+                  time.sleep(45)
+                  sreq = ApiGetKernelSessionStatusRequest()
+                  sreq.user_name = owner
+                  sreq.kernel_slug = slug
+                  sreq.version_label = f'v{ver}'
+                  st_resp = c.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                  st = str(st_resp.status).split('.')[-1].upper()
+                  print(f'native_v{ver}={st}', flush=True)
+                  if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'CANCEL_ACKNOWLEDGED'):
+                      oreq = ApiListKernelSessionOutputRequest()
+                      oreq.user_name = owner
+                      oreq.kernel_slug = slug
+                      oreq.version_label = f'v{ver}'
+                      out_resp = c.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                      raw_log = getattr(out_resp, 'log', '') or ''
+                      try:
+                          ev = json.loads(raw_log)
+                          if isinstance(ev, list):
+                              raw_log = ''.join(x.get('data', '') for x in ev if isinstance(x, dict))
+                      except Exception:
+                          pass
+                      lines = raw_log.splitlines()
+                      for ln in lines:
+                          if ln.startswith('NTL82_'):
+                              print(ln, flush=True)
+                      if st != 'COMPLETE':
+                          print('--- TAIL ---', flush=True)
+                          for ln in lines[-35:]:
+                              print(ln, flush=True)
+                          raise SystemExit(1)
+                      break
+              else:
+                  raise SystemExit('timeout')
+          q2 = api.quota_view().gpu_quota
+          print('post_remaining_min=', round((q2.total_time_allowed - q2.time_used).total_seconds() / 60.0, 3), flush=True)
+          PY
