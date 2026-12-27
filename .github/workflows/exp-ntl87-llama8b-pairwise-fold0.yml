@@ -383,7 +383,7 @@ jobs:
           with api.build_kaggle_client() as c:
               req = ApiSaveKernelRequest()
               req.slug = target
-              req.new_title = 'NTL87 Llama31 8B 16L Pairwise Fold0 20261227'
+              req.new_title = 'NTL87 Llama31 8B 16L Pairwise Fold0 20261227 v2'
               req.text = json.dumps(nb)
               req.language = 'python'
               req.kernel_type = 'notebook'
