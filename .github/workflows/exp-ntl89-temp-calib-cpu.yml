@@ -1,0 +1,414 @@
+name: exp-ntl89-temp-calib-cpu
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/exp-ntl89-temp-calib-cpu.yml"
+
+jobs:
+  run-ntl89:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Kaggle CLI
+        run: pip install --no-cache-dir kaggle==2.2.5 six
+      - name: Launch and Monitor NTL89 CPU Kernel
+        run: |
+          python - << 'PYEOF'
+          import json, os, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+          )
+          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+          target = 'kolihhan/ntl89-temp-calib-cpu-20261227'
+          q = api.quota_view().gpu_quota
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
+          print('prelaunch_remaining_min=', round(rem, 3), flush=True)
+          assert q.is_pay_to_scale_enabled is False
+
+          runner = r'''
+          import os, glob, json, time, hashlib
+          import numpy as np
+          import pandas as pd
+          from sklearn.metrics import balanced_accuracy_score, log_loss
+
+          t0 = time.time()
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+          def sha256_file(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def find_file(name):
+              hits = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+              if not hits:
+                  raise FileNotFoundError(f"Could not find {name} in /kaggle/input")
+              return hits[0]
+
+          def logit(p):
+              pc = np.clip(p, 1e-6, 1.0 - 1e-6)
+              return np.log(pc / (1.0 - pc))
+
+          def sigmoid(z):
+              zc = np.clip(z, -30.0, 30.0)
+              return 1.0 / (1.0 + np.exp(-zc))
+
+          def softmax(logits):
+              z = logits - np.max(logits, axis=1, keepdims=True)
+              e = np.exp(np.clip(z, -30.0, 30.0))
+              return e / np.sum(e, axis=1, keepdims=True)
+
+          def eval_margin(margin, y_true):
+              # margin >= 0 predicts class 0; margin < 0 predicts class 1
+              y_pred = (margin < 0.0).astype(np.int64)
+              p1 = np.clip(sigmoid(-margin), 1e-7, 1.0 - 1e-7)
+              ba = float(balanced_accuracy_score(y_true, y_pred))
+              nll = float(log_loss(y_true, p1, labels=[0, 1]))
+              return ba, nll
+
+          train_csv = find_file("train.csv")
+          actual_sha = sha256_file(train_csv)
+          assert actual_sha == TRAIN_SHA, f"train.csv SHA256 mismatch: {actual_sha}"
+          df = pd.read_csv(train_csv)
+          id_to_model = dict(zip(df["id"].values, df["model"].values))
+          print(f"NTL89_VERIFIED rows={len(df)} n_prompts={df['prompt_id'].nunique()} sha={actual_sha[:12]}", flush=True)
+
+          T_GRID = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+          REGIMES = [
+              ("base_ba62", 0.45, 1.50),
+              ("base_ba68", 0.70, 1.50),
+              ("base_ba74", 0.96, 1.50),
+              ("base_ba80", 1.26, 1.50),
+          ]
+          SEEDS = (42, 43, 44)
+          HARD_TAUS = (0.25, 0.5, 0.8, 1.2, 1.6, 2.2)
+          HARD_WS = (0.25, 0.5, 0.75, 1.0, 1.25)
+          SOFT_WS = (0.1, 0.2, 0.35, 0.5, 0.7, 0.9, 1.2, 1.5)
+          GATE_TAUS = (0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35)
+
+          npz_paths = sorted(glob.glob("/kaggle/input/**/*5fold_oof.npz", recursive=True))
+          print(f"NTL89_FOUND_5FOLD {len(npz_paths)} {[os.path.basename(p) for p in npz_paths]}", flush=True)
+
+          calib_summary = {
+              "t_grid": T_GRID,
+              "claude5": {},
+              "pairwise": {},
+          }
+
+          for p in npz_paths:
+              fname = os.path.basename(p)
+              d = np.load(p, allow_pickle=True)
+              keys = list(d.files)
+
+              # 1. Multiclass Claude-5 strict nested 5-fold temperature scaling
+              if "probs" in keys and "truth" in keys and "fold" in keys:
+                  yt = d["truth"].astype(np.int64)
+                  folds = d["fold"].astype(np.int64)
+                  if "logits" in keys:
+                      lg = d["logits"].astype(np.float64)
+                  else:
+                      lg = np.log(np.clip(d["probs"].astype(np.float64), 1e-7, 1.0))
+                  n_cls = lg.shape[1]
+                  labels = list(range(n_cls))
+                  unique_folds = sorted(np.unique(folds).tolist())
+
+                  raw_pr = softmax(lg)
+                  raw_nll = float(log_loss(yt, np.clip(raw_pr, 1e-7, 1.0), labels=labels))
+                  raw_ba = float(balanced_accuracy_score(yt, raw_pr.argmax(axis=1)))
+
+                  oof_cal_pr = np.zeros_like(raw_pr)
+                  fold_Ts = []
+                  for fk in unique_folds:
+                      tr = folds != fk
+                      va = folds == fk
+                      best_t, best_nll = 1.0, 1e9
+                      for T in T_GRID:
+                          pr_tr = softmax(lg[tr] / T)
+                          nll_tr = float(log_loss(yt[tr], np.clip(pr_tr, 1e-7, 1.0), labels=labels))
+                          if nll_tr < best_nll:
+                              best_nll, best_t = nll_tr, T
+                      fold_Ts.append(best_t)
+                      oof_cal_pr[va] = softmax(lg[va] / best_t)
+
+                  cal_nll = float(log_loss(yt, np.clip(oof_cal_pr, 1e-7, 1.0), labels=labels))
+                  cal_ba = float(balanced_accuracy_score(yt, oof_cal_pr.argmax(axis=1)))
+                  info = {
+                      "file": fname,
+                      "n_rows": int(len(yt)),
+                      "fold_Ts": fold_Ts,
+                      "mean_T": round(float(np.mean(fold_Ts)), 4),
+                      "raw_nll": round(raw_nll, 5),
+                      "cal_nll": round(cal_nll, 5),
+                      "delta_nll": round(cal_nll - raw_nll, 5),
+                      "raw_ba": round(raw_ba, 5),
+                      "cal_ba": round(cal_ba, 5),
+                  }
+                  calib_summary["claude5"][fname] = info
+                  print(f"NTL89_CLAUDE5 {json.dumps(info)}", flush=True)
+                  continue
+
+              # 2. Pairwise specialists: strict nested 5-fold T scaling + fusion benchmark
+              if "p_sym" in keys and "fold" in keys and "id_0" in keys and "id_1" in keys:
+                  id0 = d["id_0"]
+                  id1 = d["id_1"]
+                  folds_m = d["fold"].astype(np.int64)
+                  p_sym = d["p_sym"].astype(np.float64)
+                  M = len(p_sym)
+                  m0_names = sorted(set(id_to_model.get(x, "?") for x in id0))
+                  m1_names = sorted(set(id_to_model.get(x, "?") for x in id1))
+
+                  y_2m = np.concatenate([np.zeros(M, dtype=np.int64), np.ones(M, dtype=np.int64)])
+                  f_2m = np.concatenate([folds_m, folds_m])
+                  spec_l = logit(p_sym)
+                  spec_2m = np.concatenate([spec_l, -spec_l])
+                  unique_folds = sorted(np.unique(f_2m).tolist())
+
+                  raw_ba, raw_nll = eval_margin(spec_2m, y_2m)
+
+                  # Fit strict nested 5-fold temperature T per outer fold (used for OOF calibration)
+                  spec_cal_2m = np.zeros_like(spec_2m)
+                  fold_Ts = []
+                  for fk in unique_folds:
+                      tr = f_2m != fk
+                      va = f_2m == fk
+                      best_t, best_nll = 1.0, 1e9
+                      for T in T_GRID:
+                          _, nll_tr = eval_margin(spec_2m[tr] / T, y_2m[tr])
+                          if nll_tr < best_nll:
+                              best_nll, best_t = nll_tr, T
+                      fold_Ts.append(best_t)
+                      spec_cal_2m[va] = spec_2m[va] / best_t
+
+                  cal_ba, cal_nll = eval_margin(spec_cal_2m, y_2m)
+                  p_cal_2m = sigmoid(spec_cal_2m)  # P(y=0)
+
+                  spec_entry = {
+                      "file": fname,
+                      "model_0": m0_names,
+                      "model_1": m1_names,
+                      "n_pairs": int(M),
+                      "fold_Ts": fold_Ts,
+                      "mean_T": round(float(np.mean(fold_Ts)), 4),
+                      "raw_ba": round(raw_ba, 5),
+                      "raw_nll": round(raw_nll, 5),
+                      "cal_ba": round(cal_ba, 5),
+                      "cal_nll": round(cal_nll, 5),
+                      "delta_nll": round(cal_nll - raw_nll, 5),
+                      "regimes": {},
+                  }
+
+                  # Re-run strict nested 5-fold fusion benchmark across the 4 regimes
+                  wins_nll = {"hard_v3": 0, "soft_v4_raw": 0, "soft_v5_temp_calibrated": 0, "gated_temp_v5": 0}
+                  wins_ba = {"hard_v3": 0, "soft_v4_raw": 0, "soft_v5_temp_calibrated": 0, "gated_temp_v5": 0}
+
+                  for reg_name, mu, sigma in REGIMES:
+                      methods = ("base_ref", "hard_v3", "soft_v4_raw", "soft_v5_temp_calibrated", "gated_temp_v5")
+                      agg = {m: {"ba": [], "nll": []} for m in methods}
+                      params = {"hard_v3": [], "soft_v4_raw": [], "soft_v5_temp_calibrated": [], "gated_temp_v5": []}
+
+                      for seed in SEEDS:
+                          rng = np.random.default_rng(seed + int(abs(hash(fname)) % 1000))
+                          sign = np.where(y_2m == 0, 1.0, -1.0)
+                          delta_base = sign * mu + rng.normal(0.0, sigma, size=len(y_2m))
+
+                          oof_m = {m: np.zeros(len(y_2m), dtype=np.float64) for m in methods}
+                          oof_m["base_ref"][:] = delta_base
+
+                          for fk in unique_folds:
+                              tr = f_2m != fk
+                              va = f_2m == fk
+                              db_tr, sp_tr, y_tr = delta_base[tr], spec_2m[tr], y_2m[tr]
+                              db_va, sp_va = delta_base[va], spec_2m[va]
+                              adb_tr, adb_va = np.abs(db_tr), np.abs(db_va)
+
+                              # Inner-fold temperature scaling (strictly fit on inner train folds)
+                              best_t_in, best_nll_t = 1.0, 1e9
+                              for T in T_GRID:
+                                  _, nll_t = eval_margin(sp_tr / T, y_tr)
+                                  if nll_t < best_nll_t:
+                                      best_nll_t, best_t_in = nll_t, T
+                              sp_cal_tr = sp_tr / best_t_in
+                              sp_cal_va = sp_va / best_t_in
+                              p_cal_tr_conf = np.abs(sigmoid(sp_cal_tr) - 0.5)
+                              p_cal_va_conf = np.abs(sigmoid(sp_cal_va) - 0.5)
+
+                              # 1. hard_v3
+                              best_nll_h, best_cfg_h = 1e9, (1.0, 1.0)
+                              for tau in HARD_TAUS:
+                                  mask_tr = adb_tr < tau
+                                  for w in HARD_WS:
+                                      _, nll = eval_margin(np.where(mask_tr, w * sp_tr, db_tr), y_tr)
+                                      if nll < best_nll_h:
+                                          best_nll_h, best_cfg_h = nll, (tau, w)
+                              tau_h, w_h = best_cfg_h
+                              oof_m["hard_v3"][va] = np.where(adb_va < tau_h, w_h * sp_va, db_va)
+                              params["hard_v3"].append([tau_h, w_h])
+
+                              # 2. soft_v4_raw
+                              best_nll_sr, best_ws_r = 1e9, 0.5
+                              for w_s in SOFT_WS:
+                                  _, nll = eval_margin(db_tr + w_s * sp_tr, y_tr)
+                                  if nll < best_nll_sr:
+                                      best_nll_sr, best_ws_r = nll, w_s
+                              oof_m["soft_v4_raw"][va] = db_va + best_ws_r * sp_va
+                              params["soft_v4_raw"].append(best_ws_r)
+
+                              # 3. soft_v5_temp_calibrated (using strictly nested T + nested w_s)
+                              best_nll_sc, best_ws_c = 1e9, 0.5
+                              for w_s in SOFT_WS:
+                                  _, nll = eval_margin(db_tr + w_s * sp_cal_tr, y_tr)
+                                  if nll < best_nll_sc:
+                                      best_nll_sc, best_ws_c = nll, w_s
+                              oof_m["soft_v5_temp_calibrated"][va] = db_va + best_ws_c * sp_cal_va
+                              params["soft_v5_temp_calibrated"].append([best_t_in, best_ws_c])
+
+                              # 4. gated_temp_v5: calibrated soft log-odds ONLY when |p_cal - 0.5| >= tau
+                              best_nll_g, best_cfg_g = 1e9, (0.0, 0.5)
+                              for tau_g in GATE_TAUS:
+                                  g_tr = (p_cal_tr_conf >= tau_g).astype(np.float64) * sp_cal_tr
+                                  for w_s in SOFT_WS:
+                                      _, nll = eval_margin(db_tr + w_s * g_tr, y_tr)
+                                      if nll < best_nll_g:
+                                          best_nll_g, best_cfg_g = nll, (tau_g, w_s)
+                              tau_g, ws_g = best_cfg_g
+                              g_va = (p_cal_va_conf >= tau_g).astype(np.float64) * sp_cal_va
+                              oof_m["gated_temp_v5"][va] = db_va + ws_g * g_va
+                              params["gated_temp_v5"].append([best_t_in, tau_g, ws_g])
+
+                          for m in methods:
+                              ba, nll = eval_margin(oof_m[m], y_2m)
+                              agg[m]["ba"].append(ba)
+                              agg[m]["nll"].append(nll)
+
+                      reg_out = {
+                          m: {
+                              "ba": round(float(np.mean(agg[m]["ba"])), 5),
+                              "nll": round(float(np.mean(agg[m]["nll"])), 5),
+                          }
+                          for m in methods
+                      }
+                      cands = ("hard_v3", "soft_v4_raw", "soft_v5_temp_calibrated", "gated_temp_v5")
+                      best_m_nll = min(cands, key=lambda m: reg_out[m]["nll"])
+                      best_m_ba = max(cands, key=lambda m: reg_out[m]["ba"])
+                      wins_nll[best_m_nll] += 1
+                      wins_ba[best_m_ba] += 1
+                      reg_out["winner_nll"] = best_m_nll
+                      reg_out["winner_ba"] = best_m_ba
+                      reg_out["mean_params"] = {
+                          "hard_v3_tau_w": [round(float(np.mean([x[0] for x in params["hard_v3"]])), 3),
+                                            round(float(np.mean([x[1] for x in params["hard_v3"]])), 3)],
+                          "soft_v4_raw_ws": round(float(np.mean(params["soft_v4_raw"])), 3),
+                          "soft_v5_cal_T_ws": [round(float(np.mean([x[0] for x in params["soft_v5_temp_calibrated"]])), 3),
+                                               round(float(np.mean([x[1] for x in params["soft_v5_temp_calibrated"]])), 3)],
+                          "gated_v5_T_tau_ws": [round(float(np.mean([x[0] for x in params["gated_temp_v5"]])), 3),
+                                                round(float(np.mean([x[1] for x in params["gated_temp_v5"]])), 3),
+                                                round(float(np.mean([x[2] for x in params["gated_temp_v5"]])), 3)],
+                      }
+                      spec_entry["regimes"][reg_name] = reg_out
+
+                  spec_entry["wins_nll"] = wins_nll
+                  spec_entry["wins_ba"] = wins_ba
+                  spec_entry["recommended_rule_nll"] = max(wins_nll, key=lambda k: wins_nll[k])
+                  spec_entry["recommended_rule_ba"] = max(wins_ba, key=lambda k: wins_ba[k])
+                  calib_summary["pairwise"][fname] = spec_entry
+                  print(f"NTL89_PAIRWISE {fname} T={spec_entry['mean_T']} raw_nll={spec_entry['raw_nll']} cal_nll={spec_entry['cal_nll']} rule_nll={spec_entry['recommended_rule_nll']} rule_ba={spec_entry['recommended_rule_ba']}", flush=True)
+
+          calib_summary["elapsed_s"] = round(time.time() - t0, 2)
+          with open("/kaggle/working/ntl89_summary.json", "w") as f:
+              json.dump(calib_summary, f, indent=2)
+          print(f"NTL89_CALIB_SUMMARY {json.dumps(calib_summary)}", flush=True)
+          print(f"NTL89_DONE elapsed_s={calib_summary['elapsed_s']}", flush=True)
+          '''.lstrip("\n")
+
+          nb = {
+              'cells': [{'cell_type': 'code', 'execution_count': None, 'metadata': {}, 'outputs': [], 'source': runner}],
+              'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'}},
+              'nbformat': 4, 'nbformat_minor': 4,
+          }
+          with api.build_kaggle_client() as c:
+              req = ApiSaveKernelRequest()
+              req.slug = target
+              req.new_title = 'NTL89 Temp Calib Nested OOF CPU 20261227'
+              req.text = json.dumps(nb)
+              req.language = 'python'
+              req.kernel_type = 'notebook'
+              req.enable_gpu = False
+              req.enable_tpu = False
+              req.enable_internet = False
+              req.is_private = True
+              req.session_timeout_seconds = 1800
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.competition_data_sources = ['name-that-llm']
+              req.dataset_data_sources = []
+              req.kernel_data_sources = [
+                  'kolihhan/ntl80-claude5-5fold-20261224',
+                  'kolihhan/ntl82-gemini3738-pairwise-5fold-20261225',
+                  'kolihhan/ntl85-gpt56-lunasol-pairwise-5fold-20261226',
+                  'kolihhan/ntl86-gpt56-solterra-pairwise-5fold-20261226',
+              ]
+              req.model_data_sources = []
+              try:
+                  resp = c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as e:
+                  print('SAVE_ERR_BODY:', getattr(getattr(e, 'response', None), 'text', str(e)), flush=True)
+                  raise
+              assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
+              meta = json.loads(resp.to_json())
+              ver = meta.get('versionNumber') or resp.version_number
+              actual_ref = (meta.get('ref') or target).lstrip('/')
+              if actual_ref.startswith('code/'):
+                  actual_ref = actual_ref[len('code/'):]
+              print(f'launched ref={actual_ref} version={ver} gpu=false cap=1800s', flush=True)
+              owner, slug = actual_ref.split('/', 1)
+              for _ in range(90):
+                  time.sleep(20)
+                  sreq = ApiGetKernelSessionStatusRequest()
+                  sreq.user_name = owner
+                  sreq.kernel_slug = slug
+                  sreq.version_label = f'v{ver}'
+                  st_resp = c.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                  st = str(st_resp.status).split('.')[-1].upper()
+                  print(f'native_v{ver}={st}', flush=True)
+                  if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'CANCEL_ACKNOWLEDGED'):
+                      oreq = ApiListKernelSessionOutputRequest()
+                      oreq.user_name = owner
+                      oreq.kernel_slug = slug
+                      oreq.version_label = f'v{ver}'
+                      out_resp = c.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                      raw_log = getattr(out_resp, 'log', '') or ''
+                      try:
+                          ev = json.loads(raw_log)
+                          if isinstance(ev, list):
+                              raw_log = ''.join(x.get('data', '') for x in ev if isinstance(x, dict))
+                      except Exception:
+                          pass
+                      lines = raw_log.splitlines()
+                      for ln in lines:
+                          if ln.startswith('NTL89_'):
+                              print(ln, flush=True)
+                      if st != 'COMPLETE':
+                          print('--- TAIL ---', flush=True)
+                          for ln in lines[-80:]:
+                              print(ln, flush=True)
+                          raise SystemExit(1)
+                      break
+              else:
+                  raise SystemExit('timeout')
+          PYEOF
