@@ -14,6 +14,7 @@ jobs:
     env:
       KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
       KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,36 +25,23 @@ jobs:
       - name: Launch and Monitor NTL87 Kernel
         run: |
           python - << 'PYEOF'
-          import json, os, sys, time, subprocess
-          from pathlib import Path
+          import json, os, time
           from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+          )
+          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
 
-          api.authenticate()
-          user = os.environ["KAGGLE_USERNAME"]
-          slug = "ntl87-llama8b-pairwise-fold0-20261227"
-          ref = f"{user}/{slug}"
+          target = 'kolihhan/ntl87-llama8b-pairwise-fold0-20261227'
+          q = api.quota_view().gpu_quota
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
+          print('prelaunch_remaining_min=', round(rem, 3), flush=True)
+          assert q.is_pay_to_scale_enabled is False
+          assert rem >= 150, f'insufficient quota: {rem}'
 
-          # Check remaining GPU quota
-          try:
-              q = api.quota_list() if hasattr(api, "quota_list") else None
-          except Exception:
-              q = None
-          rem_min = "unknown"
-          try:
-              from kaggle.api.kaggle_api_extended import KaggleApi
-              # Fallback: check via kernel status or quota endpoint if available
-              if hasattr(api, "get_quota"):
-                  qd = api.get_quota()
-                  if hasattr(qd, "total_time_allowed") and hasattr(qd, "time_used"):
-                      rem_min = round((qd.total_time_allowed - qd.time_used) / 60.0, 1)
-          except Exception as e:
-              rem_min = f"check_err:{e}"
-          print(f"prelaunch_remaining_min={rem_min}", flush=True)
-
-          kdir = Path("kaggle_ntl87")
-          kdir.mkdir(exist_ok=True)
-
-          train_code = r'''
+          runner = r'''
           import os, sys, time, math, json, hashlib, glob
           from pathlib import Path
           import multiprocessing as mp
@@ -134,7 +122,7 @@ jobs:
                   if hasattr(self.backbone, "gradient_checkpointing_enable"):
                       self.backbone.gradient_checkpointing_enable()
                   self.head = nn.Linear(cfg.hidden_size, 1, dtype=torch.float32)
-                  print(f"[Model] Loaded {num_layers}L Llama-3.1-8B, injected {n_rep} PlainLoRALinear layers, hidden={cfg.hidden_size}", flush=True)
+                  print(f"NTL87_MODEL {num_layers}L Llama-3.1-8B injected={n_rep} hidden={cfg.hidden_size}", flush=True)
 
               def forward(self, input_ids, attention_mask):
                   out = self.backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
@@ -186,9 +174,7 @@ jobs:
               l_ba = np.concatenate(logits_ba)
               p_ab = 1.0 / (1.0 + np.exp(-np.clip(l_ab, -30, 30)))
               p_ba = 1.0 / (1.0 + np.exp(-np.clip(l_ba, -30, 30)))
-              # Symmetrized probability that (text_pos, text_neg) is in (pos, neg) order
               p_sym = 0.5 * (p_ab + (1.0 - p_ba))
-              # Evaluate on both directions for balanced accuracy & NLL
               y_true = np.concatenate([np.ones(len(p_sym)), np.zeros(len(p_sym))])
               p_both = np.concatenate([p_sym, 1.0 - p_sym])
               ba = balanced_accuracy_score(y_true, (p_both >= 0.5).astype(int))
@@ -202,7 +188,7 @@ jobs:
               torch.manual_seed(42 + gpu_id)
               np.random.seed(42 + gpu_id)
 
-              print(f"[{task_name}][GPU {gpu_id}] Starting {pos_model} vs {neg_model}", flush=True)
+              print(f"NTL87_START [{task_name}][GPU {gpu_id}] {pos_model} vs {neg_model}", flush=True)
               tokenizer = AutoTokenizer.from_pretrained(model_dir)
               if tokenizer.pad_token is None:
                   tokenizer.pad_token = tokenizer.eos_token
@@ -221,9 +207,7 @@ jobs:
 
               tr_pairs_s2 = build_pairs_from_df(tr_official, pos_model, neg_model, id_col="id")
               va_pairs    = build_pairs_from_df(va_official, pos_model, neg_model, id_col="id")
-              print(f"[{task_name}] Official Fold-0 train_pairs={len(tr_pairs_s2)}, val_pairs={len(va_pairs)}", flush=True)
 
-              # Load open pool and deduplicate against Fold-0 val texts
               pool_df = pd.read_parquet(pool_path)
               p_model_col = "model" if "model" in pool_df.columns else "model_name"
               p_text_col  = "text" if "text" in pool_df.columns else "response"
@@ -234,21 +218,18 @@ jobs:
               s1_pairs = build_pairs_from_df(pool_sub, pos_model, neg_model, text_col=p_text_col, prompt_col=p_pid_col, model_col=p_model_col)
               if len(s1_pairs) > 4000:
                   s1_pairs = s1_pairs.sample(n=4000, random_state=42).reset_index(drop=True)
-              print(f"[{task_name}] Open-pool Stage-1 pairs={len(s1_pairs)}", flush=True)
+              print(f"NTL87_DATA [{task_name}] s1={len(s1_pairs)} s2_tr={len(tr_pairs_s2)} va={len(va_pairs)}", flush=True)
 
               model = PairwiseBackbone(model_dir, num_layers=16, r=16, alpha=32.0).to(device)
               trainable = [p for p in model.parameters() if p.requires_grad]
 
               def run_stage(pairs_df, epochs, lr, bs, accum, stage_tag):
                   opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
-                  # Build directed examples
                   ex = []
                   for _, r in pairs_df.iterrows():
                       ex.append((r["text_pos"], r["text_neg"], 1.0))
                       ex.append((r["text_neg"], r["text_pos"], 0.0))
-                  total_steps = max(1, (len(ex) * epochs) // (bs * accum))
                   best_nll, best_ba, best_state, best_preds = 999.0, 0.0, None, None
-                  step = 0
                   for ep in range(epochs):
                       model.train()
                       rng = np.random.default_rng(100 + ep)
@@ -269,16 +250,15 @@ jobs:
                               torch.nn.utils.clip_grad_norm_(trainable, 1.0)
                               opt.step()
                               opt.zero_grad()
-                              step += 1
                       ba, nll, p_sym, l_ab, l_ba = eval_sym(model, tokenizer, va_pairs, device, half_len=250, bs=4)
-                      print(f"[{task_name}][{stage_tag} ep={ep+1}/{epochs}] train_loss={run_loss/max(1,n_b):.4f} val_ba={ba:.5f} val_nll={nll:.5f} elapsed={time.time()-t0:.0f}s", flush=True)
+                      print(f"NTL87_EP [{task_name}][{stage_tag} ep={ep+1}/{epochs}] loss={run_loss/max(1,n_b):.4f} ba={ba:.5f} nll={nll:.5f} t={time.time()-t0:.0f}s", flush=True)
                       if nll < best_nll:
                           best_nll, best_ba = nll, ba
                           best_preds = (p_sym, l_ab, l_ba)
                           best_state = {k: v.detach().cpu() for k, v in model.state_dict().items() if ("lora_" in k or k.startswith("head."))}
                   return best_ba, best_nll, best_state, best_preds
 
-              s1_ba, s1_nll, s1_state, _ = run_stage(s1_pairs, epochs=1, lr=2e-4, bs=2, accum=16, stage_tag="S1")
+              s1_ba, s1_nll, _, _ = run_stage(s1_pairs, epochs=1, lr=2e-4, bs=2, accum=16, stage_tag="S1")
               s2_ba, s2_nll, s2_state, s2_preds = run_stage(tr_pairs_s2, epochs=4, lr=1e-4, bs=2, accum=8, stage_tag="S2")
 
               os.makedirs(out_dir, exist_ok=True)
@@ -310,8 +290,7 @@ jobs:
               llama_dir = find_llama_dir()
               assert sha256_file(train_csv) == TRAIN_SHA, "train.csv SHA256 mismatch!"
               assert sha256_file(pool_pq) == POOL_SHA, "ntl_open_pool.parquet SHA256 mismatch!"
-              print(f"VERIFIED SHA256 | train={train_csv} | pool={pool_pq} | llama={llama_dir}", flush=True)
-              print(f"CUDA devices: {torch.cuda.device_count()}", flush=True)
+              print(f"NTL87_VERIFIED gpus={torch.cuda.device_count()} llama={llama_dir}", flush=True)
 
               out_dir = "/kaggle/working/ntl87_outputs"
               mp.set_start_method("spawn", force=True)
@@ -331,42 +310,74 @@ jobs:
 
           if __name__ == "__main__":
               main()
-          '''
-          (kdir / "train.py").write_text(train_code.lstrip("\n"))
+          '''.lstrip("\n")
 
-          meta = {
-              "id": ref,
-              "title": "NTL87 Llama-3.1-8B 16L PlainLoRA Pairwise Fold0 20261227",
-              "code_file": "train.py",
-              "language": "python",
-              "kernel_type": "script",
-              "is_private": "true",
-              "enable_gpu": "true",
-              "enable_tpu": "false",
-              "enable_internet": "false",
-              "dataset_sources": ["crtproduction/name-that-llm-open-pool"],
-              "competition_sources": ["name-that-llm"],
-              "kernel_sources": [],
-              "model_sources": ["alexchilton/llama-3-1-8b-base/transformers/default/1"],
+          nb = {
+              'cells': [{'cell_type': 'code', 'execution_count': None, 'metadata': {}, 'outputs': [], 'source': runner}],
+              'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'}},
+              'nbformat': 4, 'nbformat_minor': 4,
           }
-          (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
-
-          res = api.kernels_push(str(kdir))
-          pushed_ref = getattr(res, "ref", ref)
-          if isinstance(pushed_ref, str) and pushed_ref.startswith("code/"):
-              pushed_ref = pushed_ref[len("code/"):]
-          print(f"launched ref={pushed_ref}", flush=True)
-
-          # Poll until complete (cap 7200s)
-          t0 = time.time()
-          term = {"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED", "FAILED"}
-          while time.time() - t0 < 7200:
-              time.sleep(30)
-              st = api.kernels_status(pushed_ref)
-              status_str = str(getattr(st, "status", st)).upper()
-              if "." in status_str:
-                  status_str = status_str.split(".")[-1]
-              print(f"[{int(time.time()-t0)}s] status={status_str}", flush=True)
-              if status_str in term:
-                  break
+          with api.build_kaggle_client() as c:
+              req = ApiSaveKernelRequest()
+              req.slug = target
+              req.new_title = 'NTL87 Llama-3.1-8B 16L PlainLoRA Pairwise Fold0 20261227'
+              req.text = json.dumps(nb)
+              req.language = 'python'
+              req.kernel_type = 'notebook'
+              req.enable_gpu = True
+              req.machine_shape = 'NvidiaTeslaT4'
+              req.enable_tpu = False
+              req.enable_internet = False
+              req.is_private = True
+              req.session_timeout_seconds = 7200
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.competition_data_sources = ['name-that-llm']
+              req.dataset_data_sources = ['crtproduction/name-that-llm-open-pool']
+              req.kernel_data_sources = []
+              req.model_data_sources = ['alexchilton/llama-3-1-8b-base/transformers/default/1']
+              resp = c.kernels.kernels_api_client.save_kernel(req)
+              assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
+              meta = json.loads(resp.to_json())
+              ver = meta.get('versionNumber') or resp.version_number
+              actual_ref = (meta.get('ref') or target).lstrip('/')
+              if actual_ref.startswith('code/'):
+                  actual_ref = actual_ref[len('code/'):]
+              print(f'launched ref={actual_ref} version={ver} gpu=true cap=7200s', flush=True)
+              owner, slug = actual_ref.split('/', 1)
+              for _ in range(180):
+                  time.sleep(45)
+                  sreq = ApiGetKernelSessionStatusRequest()
+                  sreq.user_name = owner
+                  sreq.kernel_slug = slug
+                  sreq.version_label = f'v{ver}'
+                  st_resp = c.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                  st = str(st_resp.status).split('.')[-1].upper()
+                  print(f'native_v{ver}={st}', flush=True)
+                  if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'CANCEL_ACKNOWLEDGED'):
+                      oreq = ApiListKernelSessionOutputRequest()
+                      oreq.user_name = owner
+                      oreq.kernel_slug = slug
+                      oreq.version_label = f'v{ver}'
+                      out_resp = c.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                      raw_log = getattr(out_resp, 'log', '') or ''
+                      try:
+                          ev = json.loads(raw_log)
+                          if isinstance(ev, list):
+                              raw_log = ''.join(x.get('data', '') for x in ev if isinstance(x, dict))
+                      except Exception:
+                          pass
+                      lines = raw_log.splitlines()
+                      for ln in lines:
+                          if ln.startswith('NTL87_'):
+                              print(ln, flush=True)
+                      if st != 'COMPLETE':
+                          print('--- TAIL ---', flush=True)
+                          for ln in lines[-35:]:
+                              print(ln, flush=True)
+                          raise SystemExit(1)
+                      break
+              else:
+                  raise SystemExit('timeout')
+          q2 = api.quota_view().gpu_quota
+          print('post_remaining_min=', round((q2.total_time_allowed - q2.time_used).total_seconds() / 60.0, 3), flush=True)
           PYEOF
