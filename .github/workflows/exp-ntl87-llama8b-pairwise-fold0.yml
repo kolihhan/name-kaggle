@@ -320,7 +320,7 @@ jobs:
           with api.build_kaggle_client() as c:
               req = ApiSaveKernelRequest()
               req.slug = target
-              req.new_title = 'NTL87 Llama-3.1-8B 16L PlainLoRA Pairwise Fold0 20261227'
+              req.new_title = 'NTL87 Llama31 8B 16L Pairwise Fold0 20261227'
               req.text = json.dumps(nb)
               req.language = 'python'
               req.kernel_type = 'notebook'
@@ -335,7 +335,11 @@ jobs:
               req.dataset_data_sources = ['crtproduction/name-that-llm-open-pool']
               req.kernel_data_sources = []
               req.model_data_sources = ['alexchilton/llama-3-1-8b-base/transformers/default/1']
-              resp = c.kernels.kernels_api_client.save_kernel(req)
+              try:
+                  resp = c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as e:
+                  print('SAVE_ERR_BODY:', getattr(getattr(e, 'response', None), 'text', str(e)), flush=True)
+                  raise
               assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
               meta = json.loads(resp.to_json())
               ver = meta.get('versionNumber') or resp.version_number
