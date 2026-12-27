@@ -1,0 +1,372 @@
+name: exp-ntl87-llama8b-pairwise-fold0
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/exp-ntl87-llama8b-pairwise-fold0.yml"
+
+jobs:
+  run-ntl87:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Kaggle CLI
+        run: pip install --no-cache-dir kaggle==2.2.5 six
+      - name: Launch and Monitor NTL87 Kernel
+        run: |
+          python - << 'PYEOF'
+          import json, os, sys, time, subprocess
+          from pathlib import Path
+          from kaggle import api
+
+          api.authenticate()
+          user = os.environ["KAGGLE_USERNAME"]
+          slug = "ntl87-llama8b-pairwise-fold0-20261227"
+          ref = f"{user}/{slug}"
+
+          # Check remaining GPU quota
+          try:
+              q = api.quota_list() if hasattr(api, "quota_list") else None
+          except Exception:
+              q = None
+          rem_min = "unknown"
+          try:
+              from kaggle.api.kaggle_api_extended import KaggleApi
+              # Fallback: check via kernel status or quota endpoint if available
+              if hasattr(api, "get_quota"):
+                  qd = api.get_quota()
+                  if hasattr(qd, "total_time_allowed") and hasattr(qd, "time_used"):
+                      rem_min = round((qd.total_time_allowed - qd.time_used) / 60.0, 1)
+          except Exception as e:
+              rem_min = f"check_err:{e}"
+          print(f"prelaunch_remaining_min={rem_min}", flush=True)
+
+          kdir = Path("kaggle_ntl87")
+          kdir.mkdir(exist_ok=True)
+
+          train_code = r'''
+          import os, sys, time, math, json, hashlib, glob
+          from pathlib import Path
+          import multiprocessing as mp
+          import numpy as np
+          import pandas as pd
+          import torch
+          import torch.nn as nn
+          import torch.nn.functional as F
+          from sklearn.model_selection import GroupKFold
+          from sklearn.metrics import balanced_accuracy_score, log_loss
+          from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          POOL_SHA  = "f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607"
+
+          def sha256_file(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def find_file(name):
+              hits = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+              if not hits:
+                  raise FileNotFoundError(f"Could not find {name} in /kaggle/input")
+              return hits[0]
+
+          def find_llama_dir():
+              for cfg in glob.glob("/kaggle/input/**/config.json", recursive=True):
+                  if "llama" in cfg.lower():
+                      return str(Path(cfg).parent)
+              raise FileNotFoundError("Could not find llama config.json in /kaggle/input")
+
+          class PlainLoRALinear(nn.Module):
+              def __init__(self, base_linear: nn.Linear, r: int = 16, alpha: float = 32.0, dropout: float = 0.05):
+                  super().__init__()
+                  self.base = base_linear
+                  for p in self.base.parameters():
+                      p.requires_grad = False
+                  in_f, out_f = base_linear.in_features, base_linear.out_features
+                  self.r = r
+                  self.scaling = alpha / r
+                  self.drop = nn.Dropout(dropout)
+                  self.lora_A = nn.Parameter(torch.empty(r, in_f, dtype=torch.float32))
+                  self.lora_B = nn.Parameter(torch.zeros(out_f, r, dtype=torch.float32))
+                  nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+              def forward(self, x):
+                  base_out = self.base(x.to(self.base.weight.dtype))
+                  lora_out = F.linear(F.linear(self.drop(x.float()), self.lora_A), self.lora_B) * self.scaling
+                  return base_out.float() + lora_out
+
+          def inject_lora(model, targets=("q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"), r=16, alpha=32.0):
+              replaced = 0
+              for name, module in list(model.named_modules()):
+                  for child_name, child in list(module.named_children()):
+                      if child_name in targets and isinstance(child, nn.Linear):
+                          setattr(module, child_name, PlainLoRALinear(child, r=r, alpha=alpha))
+                          replaced += 1
+              return replaced
+
+          class PairwiseBackbone(nn.Module):
+              def __init__(self, model_dir, num_layers=16, r=16, alpha=32.0):
+                  super().__init__()
+                  cfg = AutoConfig.from_pretrained(model_dir)
+                  cfg.num_hidden_layers = num_layers
+                  cfg.use_cache = False
+                  self.backbone = AutoModel.from_pretrained(
+                      model_dir,
+                      config=cfg,
+                      torch_dtype=torch.float16,
+                      low_cpu_mem_usage=True,
+                  )
+                  for p in self.backbone.parameters():
+                      p.requires_grad = False
+                  n_rep = inject_lora(self.backbone, r=r, alpha=alpha)
+                  if hasattr(self.backbone, "gradient_checkpointing_enable"):
+                      self.backbone.gradient_checkpointing_enable()
+                  self.head = nn.Linear(cfg.hidden_size, 1, dtype=torch.float32)
+                  print(f"[Model] Loaded {num_layers}L Llama-3.1-8B, injected {n_rep} PlainLoRALinear layers, hidden={cfg.hidden_size}", flush=True)
+
+              def forward(self, input_ids, attention_mask):
+                  out = self.backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+                  h = out.last_hidden_state.float()
+                  mask = attention_mask.unsqueeze(-1).float()
+                  pooled = (h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+                  return self.head(pooled).squeeze(-1)
+
+          def build_pairs_from_df(df, pos_model, neg_model, text_col="text", prompt_col="prompt_id", model_col="model", id_col=None):
+              sub = df[df[model_col].isin([pos_model, neg_model])].copy()
+              pos_df = sub[sub[model_col] == pos_model].drop_duplicates(subset=[prompt_col]).set_index(prompt_col)
+              neg_df = sub[sub[model_col] == neg_model].drop_duplicates(subset=[prompt_col]).set_index(prompt_col)
+              common = pos_df.index.intersection(neg_df.index)
+              rows = []
+              for pid in common:
+                  rows.append({
+                      "prompt_id": pid,
+                      "text_pos": str(pos_df.loc[pid, text_col]),
+                      "text_neg": str(neg_df.loc[pid, text_col]),
+                      "id_pos": pos_df.loc[pid, id_col] if id_col and id_col in pos_df.columns else -1,
+                      "id_neg": neg_df.loc[pid, id_col] if id_col and id_col in neg_df.columns else -1,
+                  })
+              return pd.DataFrame(rows)
+
+          def encode_pair_batch(tokenizer, pairs_ab, half_len=250):
+              seqs = []
+              for ta, tb in pairs_ab:
+                  ia = tokenizer.encode(ta, add_special_tokens=False)[:half_len]
+                  ib = tokenizer.encode(tb, add_special_tokens=False)[:half_len]
+                  sa = tokenizer.decode(ia, skip_special_tokens=True)
+                  sb = tokenizer.decode(ib, skip_special_tokens=True)
+                  seqs.append(f"Passage A:\n{sa}\n\nPassage B:\n{sb}")
+              return tokenizer(seqs, padding=True, truncation=True, max_length=half_len*2 + 32, return_tensors="pt")
+
+          @torch.no_grad()
+          def eval_sym(model, tokenizer, val_pairs_df, device, half_len=250, bs=4):
+              model.eval()
+              logits_ab, logits_ba = [], []
+              ab_list = list(zip(val_pairs_df["text_pos"], val_pairs_df["text_neg"]))
+              ba_list = list(zip(val_pairs_df["text_neg"], val_pairs_df["text_pos"]))
+              for i in range(0, len(ab_list), bs):
+                  enc1 = encode_pair_batch(tokenizer, ab_list[i:i+bs], half_len=half_len)
+                  enc2 = encode_pair_batch(tokenizer, ba_list[i:i+bs], half_len=half_len)
+                  l1 = model(enc1["input_ids"].to(device), enc1["attention_mask"].to(device)).cpu().numpy()
+                  l2 = model(enc2["input_ids"].to(device), enc2["attention_mask"].to(device)).cpu().numpy()
+                  logits_ab.append(l1)
+                  logits_ba.append(l2)
+              l_ab = np.concatenate(logits_ab)
+              l_ba = np.concatenate(logits_ba)
+              p_ab = 1.0 / (1.0 + np.exp(-np.clip(l_ab, -30, 30)))
+              p_ba = 1.0 / (1.0 + np.exp(-np.clip(l_ba, -30, 30)))
+              # Symmetrized probability that (text_pos, text_neg) is in (pos, neg) order
+              p_sym = 0.5 * (p_ab + (1.0 - p_ba))
+              # Evaluate on both directions for balanced accuracy & NLL
+              y_true = np.concatenate([np.ones(len(p_sym)), np.zeros(len(p_sym))])
+              p_both = np.concatenate([p_sym, 1.0 - p_sym])
+              ba = balanced_accuracy_score(y_true, (p_both >= 0.5).astype(int))
+              nll = log_loss(y_true, np.clip(p_both, 1e-6, 1 - 1e-6))
+              return ba, nll, p_sym, l_ab, l_ba
+
+          def train_worker(gpu_id, task_name, pos_model, neg_model, model_dir, train_csv_path, pool_path, out_dir):
+              t0 = time.time()
+              device = torch.device(f"cuda:{gpu_id}")
+              torch.cuda.set_device(device)
+              torch.manual_seed(42 + gpu_id)
+              np.random.seed(42 + gpu_id)
+
+              print(f"[{task_name}][GPU {gpu_id}] Starting {pos_model} vs {neg_model}", flush=True)
+              tokenizer = AutoTokenizer.from_pretrained(model_dir)
+              if tokenizer.pad_token is None:
+                  tokenizer.pad_token = tokenizer.eos_token
+              tokenizer.padding_side = "right"
+
+              train_df = pd.read_csv(train_csv_path)
+              gkf = GroupKFold(n_splits=5)
+              folds = np.zeros(len(train_df), dtype=int)
+              for f, (_, vi) in enumerate(gkf.split(train_df, train_df["model"], train_df["prompt_id"])):
+                  folds[vi] = f
+              train_df["fold"] = folds
+
+              tr_official = train_df[train_df["fold"] != 0].copy()
+              va_official = train_df[train_df["fold"] == 0].copy()
+              assert len(set(tr_official["prompt_id"]).intersection(set(va_official["prompt_id"]))) == 0
+
+              tr_pairs_s2 = build_pairs_from_df(tr_official, pos_model, neg_model, id_col="id")
+              va_pairs    = build_pairs_from_df(va_official, pos_model, neg_model, id_col="id")
+              print(f"[{task_name}] Official Fold-0 train_pairs={len(tr_pairs_s2)}, val_pairs={len(va_pairs)}", flush=True)
+
+              # Load open pool and deduplicate against Fold-0 val texts
+              pool_df = pd.read_parquet(pool_path)
+              p_model_col = "model" if "model" in pool_df.columns else "model_name"
+              p_text_col  = "text" if "text" in pool_df.columns else "response"
+              p_pid_col   = "prompt_id" if "prompt_id" in pool_df.columns else "prompt"
+              val_texts = set(va_official["text"].astype(str).tolist())
+              pool_sub = pool_df[pool_df[p_model_col].isin([pos_model, neg_model])].copy()
+              pool_sub = pool_sub[~pool_sub[p_text_col].astype(str).isin(val_texts)]
+              s1_pairs = build_pairs_from_df(pool_sub, pos_model, neg_model, text_col=p_text_col, prompt_col=p_pid_col, model_col=p_model_col)
+              if len(s1_pairs) > 4000:
+                  s1_pairs = s1_pairs.sample(n=4000, random_state=42).reset_index(drop=True)
+              print(f"[{task_name}] Open-pool Stage-1 pairs={len(s1_pairs)}", flush=True)
+
+              model = PairwiseBackbone(model_dir, num_layers=16, r=16, alpha=32.0).to(device)
+              trainable = [p for p in model.parameters() if p.requires_grad]
+
+              def run_stage(pairs_df, epochs, lr, bs, accum, stage_tag):
+                  opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+                  # Build directed examples
+                  ex = []
+                  for _, r in pairs_df.iterrows():
+                      ex.append((r["text_pos"], r["text_neg"], 1.0))
+                      ex.append((r["text_neg"], r["text_pos"], 0.0))
+                  total_steps = max(1, (len(ex) * epochs) // (bs * accum))
+                  best_nll, best_ba, best_state, best_preds = 999.0, 0.0, None, None
+                  step = 0
+                  for ep in range(epochs):
+                      model.train()
+                      rng = np.random.default_rng(100 + ep)
+                      idx = rng.permutation(len(ex))
+                      opt.zero_grad()
+                      run_loss, n_b = 0.0, 0
+                      for i in range(0, len(idx), bs):
+                          batch_idx = idx[i:i+bs]
+                          ab = [(ex[j][0], ex[j][1]) for j in batch_idx]
+                          y  = torch.tensor([ex[j][2] for j in batch_idx], dtype=torch.float32, device=device)
+                          enc = encode_pair_batch(tokenizer, ab, half_len=250)
+                          logits = model(enc["input_ids"].to(device), enc["attention_mask"].to(device))
+                          loss = F.binary_cross_entropy_with_logits(logits, y) / accum
+                          loss.backward()
+                          run_loss += loss.item() * accum
+                          n_b += 1
+                          if (n_b % accum == 0) or (i + bs >= len(idx)):
+                              torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+                              opt.step()
+                              opt.zero_grad()
+                              step += 1
+                      ba, nll, p_sym, l_ab, l_ba = eval_sym(model, tokenizer, va_pairs, device, half_len=250, bs=4)
+                      print(f"[{task_name}][{stage_tag} ep={ep+1}/{epochs}] train_loss={run_loss/max(1,n_b):.4f} val_ba={ba:.5f} val_nll={nll:.5f} elapsed={time.time()-t0:.0f}s", flush=True)
+                      if nll < best_nll:
+                          best_nll, best_ba = nll, ba
+                          best_preds = (p_sym, l_ab, l_ba)
+                          best_state = {k: v.detach().cpu() for k, v in model.state_dict().items() if ("lora_" in k or k.startswith("head."))}
+                  return best_ba, best_nll, best_state, best_preds
+
+              s1_ba, s1_nll, s1_state, _ = run_stage(s1_pairs, epochs=1, lr=2e-4, bs=2, accum=16, stage_tag="S1")
+              s2_ba, s2_nll, s2_state, s2_preds = run_stage(tr_pairs_s2, epochs=4, lr=1e-4, bs=2, accum=8, stage_tag="S2")
+
+              os.makedirs(out_dir, exist_ok=True)
+              torch.save(s2_state, f"{out_dir}/{task_name}_fold0_lora.pt")
+              p_sym, l_ab, l_ba = s2_preds
+              np.savez(
+                  f"{out_dir}/{task_name}_fold0_oof.npz",
+                  prompt_ids=va_pairs["prompt_id"].values,
+                  id_pos=va_pairs["id_pos"].values,
+                  id_neg=va_pairs["id_neg"].values,
+                  p_sym=p_sym,
+                  logits_ab=l_ab,
+                  logits_ba=l_ba,
+              )
+              res = {
+                  "task": task_name, "pos": pos_model, "neg": neg_model,
+                  "s1_ba": float(s1_ba), "s1_nll": float(s1_nll),
+                  "s2_ba": float(s2_ba), "s2_nll": float(s2_nll),
+                  "elapsed_s": round(time.time() - t0, 1),
+              }
+              with open(f"{out_dir}/{task_name}_summary.json", "w") as f:
+                  json.dump(res, f, indent=2)
+              print(f"NTL87_TASK_DONE {json.dumps(res)}", flush=True)
+
+          def main():
+              t_start = time.time()
+              train_csv = find_file("train.csv")
+              pool_pq   = find_file("ntl_open_pool.parquet")
+              llama_dir = find_llama_dir()
+              assert sha256_file(train_csv) == TRAIN_SHA, "train.csv SHA256 mismatch!"
+              assert sha256_file(pool_pq) == POOL_SHA, "ntl_open_pool.parquet SHA256 mismatch!"
+              print(f"VERIFIED SHA256 | train={train_csv} | pool={pool_pq} | llama={llama_dir}", flush=True)
+              print(f"CUDA devices: {torch.cuda.device_count()}", flush=True)
+
+              out_dir = "/kaggle/working/ntl87_outputs"
+              mp.set_start_method("spawn", force=True)
+              p0 = mp.Process(target=train_worker, args=(0, "gemini3738", "gemini-3.8-flash", "gemini-3.7-flash", llama_dir, train_csv, pool_pq, out_dir))
+              p1 = mp.Process(target=train_worker, args=(1 if torch.cuda.device_count() > 1 else 0, "luna_sol", "gpt-5.6-luna", "gpt-5.6-sol", llama_dir, train_csv, pool_pq, out_dir))
+              p0.start()
+              p1.start()
+              p0.join()
+              p1.join()
+              assert p0.exitcode == 0 and p1.exitcode == 0, f"Worker failed: p0={p0.exitcode}, p1={p1.exitcode}"
+
+              summaries = {}
+              for t in ["gemini3738", "luna_sol"]:
+                  with open(f"{out_dir}/{t}_summary.json") as f:
+                      summaries[t] = json.load(f)
+              print(f"NTL87_DONE total_s={round(time.time()-t_start,1)} summaries={json.dumps(summaries)}", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          '''
+          (kdir / "train.py").write_text(train_code.lstrip("\n"))
+
+          meta = {
+              "id": ref,
+              "title": "NTL87 Llama-3.1-8B 16L PlainLoRA Pairwise Fold0 20261227",
+              "code_file": "train.py",
+              "language": "python",
+              "kernel_type": "script",
+              "is_private": "true",
+              "enable_gpu": "true",
+              "enable_tpu": "false",
+              "enable_internet": "false",
+              "dataset_sources": ["crtproduction/name-that-llm-open-pool"],
+              "competition_sources": ["name-that-llm"],
+              "kernel_sources": [],
+              "model_sources": ["alexchilton/llama-3-1-8b-base/transformers/default/1"],
+          }
+          (kdir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
+
+          res = api.kernels_push(str(kdir))
+          pushed_ref = getattr(res, "ref", ref)
+          if isinstance(pushed_ref, str) and pushed_ref.startswith("code/"):
+              pushed_ref = pushed_ref[len("code/"):]
+          print(f"launched ref={pushed_ref}", flush=True)
+
+          # Poll until complete (cap 7200s)
+          t0 = time.time()
+          term = {"COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED", "FAILED"}
+          while time.time() - t0 < 7200:
+              time.sleep(30)
+              st = api.kernels_status(pushed_ref)
+              status_str = str(getattr(st, "status", st)).upper()
+              if "." in status_str:
+                  status_str = status_str.split(".")[-1]
+              print(f"[{int(time.time()-t0)}s] status={status_str}", flush=True)
+              if status_str in term:
+                  break
+          PYEOF
