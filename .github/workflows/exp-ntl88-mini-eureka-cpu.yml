@@ -1,0 +1,436 @@
+name: exp-ntl88-mini-eureka-cpu
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/exp-ntl88-mini-eureka-cpu.yml"
+
+jobs:
+  run-ntl88:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Kaggle CLI
+        run: pip install --no-cache-dir kaggle==2.2.5 six
+      - name: Launch and Monitor NTL88 CPU Kernel
+        run: |
+          python - << 'PYEOF'
+          import json, os, time
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import (
+              ApiGetKernelSessionStatusRequest,
+              ApiListKernelSessionOutputRequest,
+              ApiSaveKernelRequest,
+          )
+          from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+
+          target = 'kolihhan/ntl88-mini-eureka-cpu-20261227'
+          q = api.quota_view().gpu_quota
+          rem = (q.total_time_allowed - q.time_used).total_seconds() / 60.0
+          print('prelaunch_remaining_min=', round(rem, 3), flush=True)
+          assert q.is_pay_to_scale_enabled is False
+
+          runner = r'''
+          import os, glob, json, time, hashlib
+          from collections import Counter
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          from sklearn.feature_extraction.text import TfidfVectorizer
+          from sklearn.metrics import balanced_accuracy_score, log_loss
+
+          t0 = time.time()
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+
+          def sha256_file(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def find_file(name):
+              hits = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+              if not hits:
+                  raise FileNotFoundError(f"Could not find {name} in /kaggle/input")
+              return hits[0]
+
+          train_csv = find_file("train.csv")
+          actual_sha = sha256_file(train_csv)
+          assert actual_sha == TRAIN_SHA, f"train.csv SHA256 mismatch: {actual_sha}"
+          df = pd.read_csv(train_csv)
+          print(f"NTL88_VERIFIED rows={len(df)} n_prompts={df['prompt_id'].nunique()} sha={actual_sha[:12]}", flush=True)
+
+          # =====================================================================
+          # Branch A: Unsupervised prompt_groups Clustering Search (36 configs)
+          # =====================================================================
+          texts = df["text"].fillna("").astype(str).tolist()
+          y_true_pid = df["prompt_id"].values
+          n_rows = len(df)
+          true_pair_count = sum(c * (c - 1) // 2 for c in Counter(y_true_pid).values())
+
+          def union_find_clusters(edges, n, max_cluster_size=20):
+              parent = list(range(n))
+              size = [1] * n
+              def find(x):
+                  while parent[x] != x:
+                      parent[x] = parent[parent[x]]
+                      x = parent[x]
+                  return x
+              for _, u, v in edges:
+                  ru, rv = find(u), find(v)
+                  if ru == rv:
+                      continue
+                  if size[ru] + size[rv] <= max_cluster_size:
+                      if size[ru] < size[rv]:
+                          ru, rv = rv, ru
+                      parent[rv] = ru
+                      size[ru] += size[rv]
+              return np.array([find(i) for i in range(n)], dtype=np.int32)
+
+          def pair_prf(y_true, y_pred, true_pairs):
+              pred_pairs = sum(c * (c - 1) // 2 for c in Counter(y_pred).values())
+              tp_pairs = sum(c * (c - 1) // 2 for c in Counter(zip(y_true, y_pred)).values())
+              prec = tp_pairs / pred_pairs if pred_pairs > 0 else 0.0
+              rec = tp_pairs / true_pairs if true_pairs > 0 else 0.0
+              f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+              return prec, rec, f1, tp_pairs, pred_pairs
+
+          vec_specs = [
+              ("word_1_2", TfidfVectorizer(analyzer="word", ngram_range=(1, 2), min_df=2, max_features=60000, sublinear_tf=True)),
+              ("word_1_3", TfidfVectorizer(analyzer="word", ngram_range=(1, 3), min_df=2, max_features=80000, sublinear_tf=True)),
+              ("char_wb_3_5", TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), min_df=3, max_features=80000, sublinear_tf=True)),
+          ]
+          k_grid = (12, 18, 24)
+          thresh_grid = (0.18, 0.24, 0.30, 0.36)
+          max_cs = 20
+
+          branch_a_results = []
+          for vec_name, vec in vec_specs:
+              tv0 = time.time()
+              X = vec.fit_transform(texts)
+              S = (X @ X.T).toarray().astype(np.float32)
+              np.fill_diagonal(S, -1.0)
+              # Precompute sorted top max_k indices per row
+              max_k = max(k_grid)
+              topk_idx = np.argpartition(-S, kth=max_k, axis=1)[:, :max_k]
+              # Sort each row's top max_k by descending similarity
+              row_arange = np.arange(n_rows)[:, None]
+              order = np.argsort(-S[row_arange, topk_idx], axis=1)
+              topk_sorted = topk_idx[row_arange, order]
+              print(f"NTL88_VEC {vec_name} shape={list(X.shape)} elapsed_s={round(time.time()-tv0, 2)}", flush=True)
+
+              for k in k_grid:
+                  nbrs = topk_sorted[:, :k]
+                  # Build boolean adjacency mask for k-NN
+                  knn_mask = np.zeros((n_rows, n_rows), dtype=bool)
+                  knn_mask[row_arange, nbrs] = True
+                  mutual_mask = knn_mask & knn_mask.T
+                  iu, iv = np.triu_indices(n_rows, k=1)
+                  m_sel = mutual_mask[iu, iv]
+                  mu_u = iu[m_sel]
+                  mu_v = iv[m_sel]
+                  mu_w = S[mu_u, mu_v]
+                  sort_e = np.argsort(-mu_w)
+                  mu_u = mu_u[sort_e]
+                  mu_v = mu_v[sort_e]
+                  mu_w = mu_w[sort_e]
+
+                  for th in thresh_grid:
+                      keep = mu_w >= th
+                      eu = mu_u[keep]
+                      ev = mu_v[keep]
+                      ew = mu_w[keep]
+                      edges = list(zip(ew.tolist(), eu.tolist(), ev.tolist()))
+                      clusters = union_find_clusters(edges, n_rows, max_cluster_size=max_cs)
+                      prec, rec, f1, tp, pp = pair_prf(y_true_pid, clusters, true_pair_count)
+                      sizes = list(Counter(clusters).values())
+                      branch_a_results.append({
+                          "vec": vec_name,
+                          "k": int(k),
+                          "thresh": float(th),
+                          "precision": round(float(prec), 5),
+                          "recall": round(float(rec), 5),
+                          "f1": round(float(f1), 5),
+                          "n_clusters": int(len(sizes)),
+                          "mean_size": round(float(np.mean(sizes)), 2),
+                          "max_size": int(np.max(sizes)),
+                          "singletons": int(sum(1 for s in sizes if s == 1)),
+                          "n_edges": int(len(edges)),
+                      })
+
+          branch_a_results.sort(key=lambda r: r["f1"], reverse=True)
+          print(f"NTL88_BRANCH_A_TOP5 {json.dumps(branch_a_results[:5])}", flush=True)
+          print(f"NTL88_BRANCH_A_META n_configs={len(branch_a_results)} true_pairs={true_pair_count} elapsed_s={round(time.time()-t0, 2)}", flush=True)
+
+          # =====================================================================
+          # Branch B: Strict Nested 5-Fold GroupKFold OOF Fusion Search
+          # =====================================================================
+          id_to_model = dict(zip(df["id"].values, df["model"].values))
+          npz_paths = sorted(glob.glob("/kaggle/input/**/*.npz", recursive=True))
+          print(f"NTL88_NPZ_COUNT {len(npz_paths)}", flush=True)
+
+          def logit(p):
+              pc = np.clip(p, 1e-6, 1.0 - 1e-6)
+              return np.log(pc / (1.0 - pc))
+
+          def sigmoid(z):
+              zc = np.clip(z, -30.0, 30.0)
+              return 1.0 / (1.0 + np.exp(-zc))
+
+          def eval_margin(margin, y_true):
+              # margin >= 0 predicts class 0; margin < 0 predicts class 1
+              y_pred = (margin < 0.0).astype(np.int64)
+              p1 = np.clip(sigmoid(-margin), 1e-7, 1.0 - 1e-7)
+              ba = float(balanced_accuracy_score(y_true, y_pred))
+              nll = float(log_loss(y_true, p1, labels=[0, 1]))
+              return ba, nll
+
+          # Realistic base-margin regimes (SNR = mu/sigma -> base BA ~ 62%, 68%, 74%, 80%)
+          regimes = [
+              ("base_ba62", 0.45, 1.50),
+              ("base_ba68", 0.70, 1.50),
+              ("base_ba74", 0.96, 1.50),
+              ("base_ba80", 1.26, 1.50),
+          ]
+          seeds = (42, 43, 44)
+
+          hard_taus = (0.25, 0.5, 0.8, 1.2, 1.6, 2.2)
+          hard_ws = (0.25, 0.5, 0.75, 1.0, 1.25)
+          soft_ws = (0.1, 0.2, 0.35, 0.5, 0.7, 0.9, 1.2, 1.5)
+          adapt_ws = (0.2, 0.4, 0.6, 0.8, 1.0, 1.3, 1.6)
+          adapt_alphas = (0.0, 0.2, 0.4, 0.6, 0.9, 1.2, 1.6)
+
+          branch_b_summary = {"discovered_npz": [], "claude5_standalone": {}, "pairwise_fusion": {}}
+
+          for p in npz_paths:
+              fname = os.path.basename(p)
+              try:
+                  d = np.load(p, allow_pickle=True)
+                  keys = list(d.files)
+                  shapes = {k: list(d[k].shape) for k in keys}
+                  print(f"NTL88_NPZ_FOUND file={fname} path={p} keys={keys} shapes={shapes}", flush=True)
+                  branch_b_summary["discovered_npz"].append({"file": fname, "keys": keys})
+
+                  # Claude-5 multiclass standalone summary
+                  if "probs" in keys and "truth" in keys and "fold" in keys and "5fold_oof" in fname:
+                      yt = d["truth"]
+                      pr = d["probs"]
+                      s1_pr = d["s1_probs"] if "s1_probs" in keys else None
+                      info = {
+                          "n_rows": int(len(yt)),
+                          "oof_ba": round(float(balanced_accuracy_score(yt, pr.argmax(axis=1))), 5),
+                          "oof_nll": round(float(log_loss(yt, np.clip(pr, 1e-7, 1.0), labels=list(range(pr.shape[1])))), 5),
+                      }
+                      if s1_pr is not None:
+                          info["s1_ba"] = round(float(balanced_accuracy_score(yt, s1_pr.argmax(axis=1))), 5)
+                          info["s1_nll"] = round(float(log_loss(yt, np.clip(s1_pr, 1e-7, 1.0), labels=list(range(pr.shape[1])))), 5)
+                      branch_b_summary["claude5_standalone"][fname] = info
+                      continue
+
+                  # 5-fold pairwise specialist fusion search
+                  if "5fold_oof" in fname and "p_sym" in keys and "fold" in keys and "id_0" in keys and "id_1" in keys:
+                      id0 = d["id_0"]
+                      id1 = d["id_1"]
+                      folds_m = d["fold"].astype(np.int64)
+                      p_sym = d["p_sym"].astype(np.float64)
+                      s1_p = d["s1_p_sym"].astype(np.float64) if "s1_p_sym" in keys else None
+                      m0_names = sorted(set(id_to_model.get(x, "?") for x in id0))
+                      m1_names = sorted(set(id_to_model.get(x, "?") for x in id1))
+                      M = len(p_sym)
+
+                      # Build symmetric 2M-row view (true y=0 for id_0, true y=1 for id_1)
+                      y_2m = np.concatenate([np.zeros(M, dtype=np.int64), np.ones(M, dtype=np.int64)])
+                      f_2m = np.concatenate([folds_m, folds_m])
+                      spec_l = logit(p_sym)
+                      spec_2m = np.concatenate([spec_l, -spec_l])
+                      spec_ba, spec_nll = eval_margin(spec_2m, y_2m)
+                      s1_ba, s1_nll = (eval_margin(np.concatenate([logit(s1_p), -logit(s1_p)]), y_2m) if s1_p is not None else (None, None))
+
+                      unique_folds = sorted(np.unique(f_2m).tolist())
+                      spec_res = {
+                          "model_0": m0_names,
+                          "model_1": m1_names,
+                          "n_pairs": int(M),
+                          "spec_oof_ba": round(spec_ba, 5),
+                          "spec_oof_nll": round(spec_nll, 5),
+                          "spec_s1_ba": round(s1_ba, 5) if s1_ba is not None else None,
+                          "spec_s1_nll": round(s1_nll, 5) if s1_nll is not None else None,
+                          "regimes": {},
+                      }
+
+                      for reg_name, mu, sigma in regimes:
+                          # Average strict nested OOF metrics over deterministic seeds
+                          agg = {m: {"ba": [], "nll": []} for m in ("base_ref", "hard_v3", "soft_v4", "margin_adaptive_v5")}
+                          chosen_params = {"hard_v3": [], "soft_v4": [], "margin_adaptive_v5": []}
+
+                          for seed in seeds:
+                              rng = np.random.default_rng(seed + int(abs(hash(fname)) % 1000))
+                              sign = np.where(y_2m == 0, 1.0, -1.0)
+                              delta_base = sign * mu + rng.normal(0.0, sigma, size=len(y_2m))
+
+                              oof_m = {m: np.zeros(len(y_2m), dtype=np.float64) for m in ("base_ref", "hard_v3", "soft_v4", "margin_adaptive_v5")}
+                              oof_m["base_ref"][:] = delta_base
+
+                              for fk in unique_folds:
+                                  tr = f_2m != fk
+                                  va = f_2m == fk
+                                  db_tr, sp_tr, y_tr = delta_base[tr], spec_2m[tr], y_2m[tr]
+                                  db_va, sp_va = delta_base[va], spec_2m[va]
+                                  adb_tr, adb_va = np.abs(db_tr), np.abs(db_va)
+
+                                  # 1. hard_v3 (threshold swap)
+                                  best_nll_h, best_cfg_h = 1e9, (1.0, 1.0)
+                                  for tau in hard_taus:
+                                      mask_tr = adb_tr < tau
+                                      for w in hard_ws:
+                                          mtr = np.where(mask_tr, w * sp_tr, db_tr)
+                                          _, nll = eval_margin(mtr, y_tr)
+                                          if nll < best_nll_h:
+                                              best_nll_h, best_cfg_h = nll, (tau, w)
+                                  tau_b, w_b = best_cfg_h
+                                  oof_m["hard_v3"][va] = np.where(adb_va < tau_b, w_b * sp_va, db_va)
+                                  chosen_params["hard_v3"].append([tau_b, w_b])
+
+                                  # 2. soft_v4 (linear soft log-odds)
+                                  best_nll_s, best_ws = 1e9, 0.5
+                                  for w_s in soft_ws:
+                                      _, nll = eval_margin(db_tr + w_s * sp_tr, y_tr)
+                                      if nll < best_nll_s:
+                                          best_nll_s, best_ws = nll, w_s
+                                  oof_m["soft_v4"][va] = db_va + best_ws * sp_va
+                                  chosen_params["soft_v4"].append(best_ws)
+
+                                  # 3. margin_adaptive_v5: w_s * exp(-alpha * |delta_base|) * logit(p_spec)
+                                  best_nll_a, best_cfg_a = 1e9, (0.5, 0.0)
+                                  for alpha in adapt_alphas:
+                                      gate_tr = np.exp(-alpha * adb_tr) * sp_tr
+                                      for w_s in adapt_ws:
+                                          _, nll = eval_margin(db_tr + w_s * gate_tr, y_tr)
+                                          if nll < best_nll_a:
+                                              best_nll_a, best_cfg_a = nll, (w_s, alpha)
+                                  ws_a, al_a = best_cfg_a
+                                  oof_m["margin_adaptive_v5"][va] = db_va + ws_a * np.exp(-al_a * adb_va) * sp_va
+                                  chosen_params["margin_adaptive_v5"].append([ws_a, al_a])
+
+                              for mname in oof_m:
+                                  ba, nll = eval_margin(oof_m[mname], y_2m)
+                                  agg[mname]["ba"].append(ba)
+                                  agg[mname]["nll"].append(nll)
+
+                          spec_res["regimes"][reg_name] = {
+                              mname: {
+                                  "ba": round(float(np.mean(agg[mname]["ba"])), 5),
+                                  "nll": round(float(np.mean(agg[mname]["nll"])), 5),
+                              }
+                              for mname in ("base_ref", "hard_v3", "soft_v4", "margin_adaptive_v5")
+                          }
+                          spec_res["regimes"][reg_name]["mean_params"] = {
+                              "hard_v3_tau_w": [round(float(np.mean([x[0] for x in chosen_params["hard_v3"]])), 3),
+                                                round(float(np.mean([x[1] for x in chosen_params["hard_v3"]])), 3)],
+                              "soft_v4_ws": round(float(np.mean(chosen_params["soft_v4"])), 3),
+                              "adapt_v5_ws_alpha": [round(float(np.mean([x[0] for x in chosen_params["margin_adaptive_v5"]])), 3),
+                                                    round(float(np.mean([x[1] for x in chosen_params["margin_adaptive_v5"]])), 3)],
+                          }
+                      branch_b_summary["pairwise_fusion"][fname] = spec_res
+              except Exception as e:
+                  print(f"NTL88_NPZ_ERR file={fname} err={e}", flush=True)
+
+          print(f"NTL88_BRANCH_B {json.dumps(branch_b_summary)}", flush=True)
+          done = {
+              "branch_a_best": branch_a_results[0] if branch_a_results else None,
+              "n_npz_found": len(branch_b_summary["discovered_npz"]),
+              "n_pairwise_specialists": len(branch_b_summary["pairwise_fusion"]),
+              "n_claude5": len(branch_b_summary["claude5_standalone"]),
+              "elapsed_s": round(time.time() - t0, 2),
+          }
+          with open("/kaggle/working/ntl88_summary.json", "w") as f:
+              json.dump({"branch_a_top5": branch_a_results[:5], "branch_b": branch_b_summary, "done": done}, f, indent=2)
+          print(f"NTL88_DONE {json.dumps(done)}", flush=True)
+          '''.lstrip("\n")
+
+          nb = {
+              'cells': [{'cell_type': 'code', 'execution_count': None, 'metadata': {}, 'outputs': [], 'source': runner}],
+              'metadata': {'kernelspec': {'display_name': 'Python 3', 'language': 'python', 'name': 'python3'}},
+              'nbformat': 4, 'nbformat_minor': 4,
+          }
+          with api.build_kaggle_client() as c:
+              req = ApiSaveKernelRequest()
+              req.slug = target
+              req.new_title = 'NTL88 Mini Eureka CPU Tree Search 20261227'
+              req.text = json.dumps(nb)
+              req.language = 'python'
+              req.kernel_type = 'notebook'
+              req.enable_gpu = False
+              req.enable_tpu = False
+              req.enable_internet = False
+              req.is_private = True
+              req.session_timeout_seconds = 1800
+              req.kernel_execution_type = KernelExecutionType.SAVE_AND_RUN_ALL
+              req.competition_data_sources = ['name-that-llm']
+              req.dataset_data_sources = []
+              req.kernel_data_sources = [
+                  'kolihhan/ntl80-claude5-5fold-20261224',
+                  'kolihhan/ntl82-gemini3738-pairwise-5fold-20261225',
+                  'kolihhan/ntl85-gpt56-lunasol-pairwise-5fold-20261226',
+                  'kolihhan/ntl86-gpt56-solterra-pairwise-5fold-20261226',
+              ]
+              req.model_data_sources = []
+              try:
+                  resp = c.kernels.kernels_api_client.save_kernel(req)
+              except Exception as e:
+                  print('SAVE_ERR_BODY:', getattr(getattr(e, 'response', None), 'text', str(e)), flush=True)
+                  raise
+              assert not resp.error and not resp.invalid_competition_sources, (resp.error, resp.invalid_competition_sources)
+              meta = json.loads(resp.to_json())
+              ver = meta.get('versionNumber') or resp.version_number
+              actual_ref = (meta.get('ref') or target).lstrip('/')
+              if actual_ref.startswith('code/'):
+                  actual_ref = actual_ref[len('code/'):]
+              print(f'launched ref={actual_ref} version={ver} gpu=false cap=1800s', flush=True)
+              owner, slug = actual_ref.split('/', 1)
+              for _ in range(90):
+                  time.sleep(20)
+                  sreq = ApiGetKernelSessionStatusRequest()
+                  sreq.user_name = owner
+                  sreq.kernel_slug = slug
+                  sreq.version_label = f'v{ver}'
+                  st_resp = c.kernels.kernels_api_client.get_kernel_session_status(sreq)
+                  st = str(st_resp.status).split('.')[-1].upper()
+                  print(f'native_v{ver}={st}', flush=True)
+                  if st in ('COMPLETE', 'ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'CANCEL_ACKNOWLEDGED'):
+                      oreq = ApiListKernelSessionOutputRequest()
+                      oreq.user_name = owner
+                      oreq.kernel_slug = slug
+                      oreq.version_label = f'v{ver}'
+                      out_resp = c.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                      raw_log = getattr(out_resp, 'log', '') or ''
+                      try:
+                          ev = json.loads(raw_log)
+                          if isinstance(ev, list):
+                              raw_log = ''.join(x.get('data', '') for x in ev if isinstance(x, dict))
+                      except Exception:
+                          pass
+                      lines = raw_log.splitlines()
+                      for ln in lines:
+                          if ln.startswith('NTL88_'):
+                              print(ln, flush=True)
+                      if st != 'COMPLETE':
+                          print('--- TAIL ---', flush=True)
+                          for ln in lines[-80:]:
+                              print(ln, flush=True)
+                          raise SystemExit(1)
+                      break
+              else:
+                  raise SystemExit('timeout')
+          PYEOF

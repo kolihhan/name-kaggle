@@ -42,9 +42,15 @@ jobs:
           assert rem >= 150, f'insufficient quota: {rem}'
 
           runner = r'''
-          import os, sys, time, math, json, hashlib, glob
+          import os, sys, time, json, hashlib, glob, subprocess
           from pathlib import Path
-          import multiprocessing as mp
+          import torch
+
+          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
+          POOL_SHA  = "f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607"
+
+          WORKER_CODE = r"""
+          import os, sys, time, math, json, argparse
           import numpy as np
           import pandas as pd
           import torch
@@ -53,28 +59,6 @@ jobs:
           from sklearn.model_selection import GroupKFold
           from sklearn.metrics import balanced_accuracy_score, log_loss
           from transformers import AutoConfig, AutoModel, AutoTokenizer
-
-          TRAIN_SHA = "40a22ce8d88c5f46feb4637a099db815bef5f713ffe53e89dbe1b7b21de77707"
-          POOL_SHA  = "f65e5f545949251c561f04674d715569874d3373e4171f074aac79ee3d464607"
-
-          def sha256_file(p):
-              h = hashlib.sha256()
-              with open(p, "rb") as f:
-                  for chunk in iter(lambda: f.read(1 << 20), b""):
-                      h.update(chunk)
-              return h.hexdigest()
-
-          def find_file(name):
-              hits = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
-              if not hits:
-                  raise FileNotFoundError(f"Could not find {name} in /kaggle/input")
-              return hits[0]
-
-          def find_llama_dir():
-              for cfg in glob.glob("/kaggle/input/**/config.json", recursive=True):
-                  if "llama" in cfg.lower():
-                      return str(Path(cfg).parent)
-              raise FileNotFoundError("Could not find llama config.json in /kaggle/input")
 
           class PlainLoRALinear(nn.Module):
               def __init__(self, base_linear: nn.Linear, r: int = 16, alpha: float = 32.0, dropout: float = 0.05):
@@ -181,20 +165,32 @@ jobs:
               nll = log_loss(y_true, np.clip(p_both, 1e-6, 1 - 1e-6))
               return ba, nll, p_sym, l_ab, l_ba
 
-          def train_worker(gpu_id, task_name, pos_model, neg_model, model_dir, train_csv_path, pool_path, out_dir):
-              t0 = time.time()
-              device = torch.device(f"cuda:{gpu_id}")
-              torch.cuda.set_device(device)
-              torch.manual_seed(42 + gpu_id)
-              np.random.seed(42 + gpu_id)
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--task", required=True)
+              ap.add_argument("--pos", required=True)
+              ap.add_argument("--neg", required=True)
+              ap.add_argument("--model_dir", required=True)
+              ap.add_argument("--train_csv", required=True)
+              ap.add_argument("--pool_pq", required=True)
+              ap.add_argument("--out_dir", required=True)
+              ap.add_argument("--seed_offset", type=int, default=0)
+              args = ap.parse_args()
 
-              print(f"NTL87_START [{task_name}][GPU {gpu_id}] {pos_model} vs {neg_model}", flush=True)
-              tokenizer = AutoTokenizer.from_pretrained(model_dir)
+              t0 = time.time()
+              device = torch.device("cuda:0")
+              torch.cuda.set_device(device)
+              torch.manual_seed(42 + args.seed_offset)
+              np.random.seed(42 + args.seed_offset)
+              vis = os.environ.get("CUDA_VISIBLE_DEVICES", "unset")
+              print(f"NTL87_START [{args.task}][CUDA_VISIBLE_DEVICES={vis}] {args.pos} vs {args.neg}", flush=True)
+
+              tokenizer = AutoTokenizer.from_pretrained(args.model_dir)
               if tokenizer.pad_token is None:
                   tokenizer.pad_token = tokenizer.eos_token
               tokenizer.padding_side = "right"
 
-              train_df = pd.read_csv(train_csv_path)
+              train_df = pd.read_csv(args.train_csv)
               gkf = GroupKFold(n_splits=5)
               folds = np.zeros(len(train_df), dtype=int)
               for f, (_, vi) in enumerate(gkf.split(train_df, train_df["model"], train_df["prompt_id"])):
@@ -205,22 +201,22 @@ jobs:
               va_official = train_df[train_df["fold"] == 0].copy()
               assert len(set(tr_official["prompt_id"]).intersection(set(va_official["prompt_id"]))) == 0
 
-              tr_pairs_s2 = build_pairs_from_df(tr_official, pos_model, neg_model, id_col="id")
-              va_pairs    = build_pairs_from_df(va_official, pos_model, neg_model, id_col="id")
+              tr_pairs_s2 = build_pairs_from_df(tr_official, args.pos, args.neg, id_col="id")
+              va_pairs    = build_pairs_from_df(va_official, args.pos, args.neg, id_col="id")
 
-              pool_df = pd.read_parquet(pool_path)
+              pool_df = pd.read_parquet(args.pool_pq)
               p_model_col = "model" if "model" in pool_df.columns else "model_name"
               p_text_col  = "text" if "text" in pool_df.columns else "response"
               p_pid_col   = "prompt_id" if "prompt_id" in pool_df.columns else "prompt"
               val_texts = set(va_official["text"].astype(str).tolist())
-              pool_sub = pool_df[pool_df[p_model_col].isin([pos_model, neg_model])].copy()
+              pool_sub = pool_df[pool_df[p_model_col].isin([args.pos, args.neg])].copy()
               pool_sub = pool_sub[~pool_sub[p_text_col].astype(str).isin(val_texts)]
-              s1_pairs = build_pairs_from_df(pool_sub, pos_model, neg_model, text_col=p_text_col, prompt_col=p_pid_col, model_col=p_model_col)
+              s1_pairs = build_pairs_from_df(pool_sub, args.pos, args.neg, text_col=p_text_col, prompt_col=p_pid_col, model_col=p_model_col)
               if len(s1_pairs) > 4000:
                   s1_pairs = s1_pairs.sample(n=4000, random_state=42).reset_index(drop=True)
-              print(f"NTL87_DATA [{task_name}] s1={len(s1_pairs)} s2_tr={len(tr_pairs_s2)} va={len(va_pairs)}", flush=True)
+              print(f"NTL87_DATA [{args.task}] s1={len(s1_pairs)} s2_tr={len(tr_pairs_s2)} va={len(va_pairs)}", flush=True)
 
-              model = PairwiseBackbone(model_dir, num_layers=16, r=16, alpha=32.0).to(device)
+              model = PairwiseBackbone(args.model_dir, num_layers=16, r=16, alpha=32.0).to(device)
               trainable = [p for p in model.parameters() if p.requires_grad]
 
               def run_stage(pairs_df, epochs, lr, bs, accum, stage_tag):
@@ -251,7 +247,7 @@ jobs:
                               opt.step()
                               opt.zero_grad()
                       ba, nll, p_sym, l_ab, l_ba = eval_sym(model, tokenizer, va_pairs, device, half_len=250, bs=4)
-                      print(f"NTL87_EP [{task_name}][{stage_tag} ep={ep+1}/{epochs}] loss={run_loss/max(1,n_b):.4f} ba={ba:.5f} nll={nll:.5f} t={time.time()-t0:.0f}s", flush=True)
+                      print(f"NTL87_EP [{args.task}][{stage_tag} ep={ep+1}/{epochs}] loss={run_loss/max(1,n_b):.4f} ba={ba:.5f} nll={nll:.5f} t={time.time()-t0:.0f}s", flush=True)
                       if nll < best_nll:
                           best_nll, best_ba = nll, ba
                           best_preds = (p_sym, l_ab, l_ba)
@@ -261,11 +257,11 @@ jobs:
               s1_ba, s1_nll, _, _ = run_stage(s1_pairs, epochs=1, lr=2e-4, bs=2, accum=16, stage_tag="S1")
               s2_ba, s2_nll, s2_state, s2_preds = run_stage(tr_pairs_s2, epochs=4, lr=1e-4, bs=2, accum=8, stage_tag="S2")
 
-              os.makedirs(out_dir, exist_ok=True)
-              torch.save(s2_state, f"{out_dir}/{task_name}_fold0_lora.pt")
+              os.makedirs(args.out_dir, exist_ok=True)
+              torch.save(s2_state, f"{args.out_dir}/{args.task}_fold0_lora.pt")
               p_sym, l_ab, l_ba = s2_preds
               np.savez(
-                  f"{out_dir}/{task_name}_fold0_oof.npz",
+                  f"{args.out_dir}/{args.task}_fold0_oof.npz",
                   prompt_ids=va_pairs["prompt_id"].values,
                   id_pos=va_pairs["id_pos"].values,
                   id_neg=va_pairs["id_neg"].values,
@@ -274,42 +270,109 @@ jobs:
                   logits_ba=l_ba,
               )
               res = {
-                  "task": task_name, "pos": pos_model, "neg": neg_model,
+                  "task": args.task, "pos": args.pos, "neg": args.neg,
                   "s1_ba": float(s1_ba), "s1_nll": float(s1_nll),
                   "s2_ba": float(s2_ba), "s2_nll": float(s2_nll),
                   "elapsed_s": round(time.time() - t0, 1),
               }
-              with open(f"{out_dir}/{task_name}_summary.json", "w") as f:
+              with open(f"{args.out_dir}/{args.task}_summary.json", "w") as f:
                   json.dump(res, f, indent=2)
               print(f"NTL87_TASK_DONE {json.dumps(res)}", flush=True)
 
-          def main():
-              t_start = time.time()
-              train_csv = find_file("train.csv")
-              pool_pq   = find_file("ntl_open_pool.parquet")
-              llama_dir = find_llama_dir()
-              assert sha256_file(train_csv) == TRAIN_SHA, "train.csv SHA256 mismatch!"
-              assert sha256_file(pool_pq) == POOL_SHA, "ntl_open_pool.parquet SHA256 mismatch!"
-              print(f"NTL87_VERIFIED gpus={torch.cuda.device_count()} llama={llama_dir}", flush=True)
-
-              out_dir = "/kaggle/working/ntl87_outputs"
-              mp.set_start_method("spawn", force=True)
-              p0 = mp.Process(target=train_worker, args=(0, "gemini3738", "gemini-3.8-flash", "gemini-3.7-flash", llama_dir, train_csv, pool_pq, out_dir))
-              p1 = mp.Process(target=train_worker, args=(1 if torch.cuda.device_count() > 1 else 0, "luna_sol", "gpt-5.6-luna", "gpt-5.6-sol", llama_dir, train_csv, pool_pq, out_dir))
-              p0.start()
-              p1.start()
-              p0.join()
-              p1.join()
-              assert p0.exitcode == 0 and p1.exitcode == 0, f"Worker failed: p0={p0.exitcode}, p1={p1.exitcode}"
-
-              summaries = {}
-              for t in ["gemini3738", "luna_sol"]:
-                  with open(f"{out_dir}/{t}_summary.json") as f:
-                      summaries[t] = json.load(f)
-              print(f"NTL87_DONE total_s={round(time.time()-t_start,1)} summaries={json.dumps(summaries)}", flush=True)
-
           if __name__ == "__main__":
               main()
+          """.lstrip("\n")
+
+          def sha256_file(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def find_file(name):
+              hits = glob.glob(f"/kaggle/input/**/{name}", recursive=True)
+              if not hits:
+                  raise FileNotFoundError(f"Could not find {name} in /kaggle/input")
+              return hits[0]
+
+          def find_llama_dir():
+              for cfg in glob.glob("/kaggle/input/**/config.json", recursive=True):
+                  if "llama" in cfg.lower():
+                      return str(Path(cfg).parent)
+              raise FileNotFoundError("Could not find llama config.json in /kaggle/input")
+
+          t_start = time.time()
+          train_csv = find_file("train.csv")
+          pool_pq   = find_file("ntl_open_pool.parquet")
+          llama_dir = find_llama_dir()
+          assert sha256_file(train_csv) == TRAIN_SHA, "train.csv SHA256 mismatch!"
+          assert sha256_file(pool_pq) == POOL_SHA, "ntl_open_pool.parquet SHA256 mismatch!"
+          ngpu = torch.cuda.device_count()
+          print(f"NTL87_VERIFIED gpus={ngpu} llama={llama_dir}", flush=True)
+
+          worker_path = "/kaggle/working/ntl87_worker.py"
+          with open(worker_path, "w") as f:
+              f.write(WORKER_CODE)
+
+          out_dir = "/kaggle/working/ntl87_outputs"
+          os.makedirs(out_dir, exist_ok=True)
+          log0_path = "/kaggle/working/ntl87_gemini3738.log"
+          log1_path = "/kaggle/working/ntl87_luna_sol.log"
+
+          env0 = os.environ.copy()
+          env0["CUDA_VISIBLE_DEVICES"] = "0"
+          env0["PYTHONUNBUFFERED"] = "1"
+          env1 = os.environ.copy()
+          env1["CUDA_VISIBLE_DEVICES"] = "1" if ngpu > 1 else "0"
+          env1["PYTHONUNBUFFERED"] = "1"
+
+          cmd0 = [
+              sys.executable, worker_path,
+              "--task", "gemini3738",
+              "--pos", "gemini-3.8-flash",
+              "--neg", "gemini-3.7-flash",
+              "--model_dir", llama_dir,
+              "--train_csv", train_csv,
+              "--pool_pq", pool_pq,
+              "--out_dir", out_dir,
+              "--seed_offset", "0",
+          ]
+          cmd1 = [
+              sys.executable, worker_path,
+              "--task", "luna_sol",
+              "--pos", "gpt-5.6-luna",
+              "--neg", "gpt-5.6-sol",
+              "--model_dir", llama_dir,
+              "--train_csv", train_csv,
+              "--pool_pq", pool_pq,
+              "--out_dir", out_dir,
+              "--seed_offset", "1",
+          ]
+
+          with open(log0_path, "w") as f0, open(log1_path, "w") as f1:
+              p0 = subprocess.Popen(cmd0, env=env0, stdout=f0, stderr=subprocess.STDOUT)
+              p1 = subprocess.Popen(cmd1, env=env1, stdout=f1, stderr=subprocess.STDOUT)
+              p0.wait()
+              p1.wait()
+
+          print("NTL87_LOG_START gemini3738", flush=True)
+          with open(log0_path, "r") as f0:
+              print(f0.read(), flush=True)
+          print("NTL87_LOG_END gemini3738", flush=True)
+
+          print("NTL87_LOG_START luna_sol", flush=True)
+          with open(log1_path, "r") as f1:
+              print(f1.read(), flush=True)
+          print("NTL87_LOG_END luna_sol", flush=True)
+
+          assert p0.returncode == 0 and p1.returncode == 0, f"Worker failed: p0={p0.returncode}, p1={p1.returncode}"
+
+          summaries = {}
+          for t in ["gemini3738", "luna_sol"]:
+              with open(f"{out_dir}/{t}_summary.json") as f:
+                  summaries[t] = json.load(f)
+          print(f"NTL87_DONE total_s={round(time.time()-t_start,1)} summaries={json.dumps(summaries)}", flush=True)
           '''.lstrip("\n")
 
           nb = {
@@ -376,7 +439,7 @@ jobs:
                               print(ln, flush=True)
                       if st != 'COMPLETE':
                           print('--- TAIL ---', flush=True)
-                          for ln in lines[-35:]:
+                          for ln in lines[-120:]:
                               print(ln, flush=True)
                           raise SystemExit(1)
                       break
