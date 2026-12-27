@@ -205,9 +205,10 @@ jobs:
               va_pairs    = build_pairs_from_df(va_official, args.pos, args.neg, id_col="id")
 
               pool_df = pd.read_parquet(args.pool_pq)
-              p_model_col = "model" if "model" in pool_df.columns else "model_name"
-              p_text_col  = "text" if "text" in pool_df.columns else "response"
-              p_pid_col   = "prompt_id" if "prompt_id" in pool_df.columns else "prompt"
+              print("NTL87_POOL_COLS", pool_df.columns.tolist(), flush=True)
+              p_model_col = "model"
+              p_text_col  = "text"
+              p_pid_col   = "prompt_canon"
               val_texts = set(va_official["text"].astype(str).tolist())
               pool_sub = pool_df[pool_df[p_model_col].isin([args.pos, args.neg])].copy()
               pool_sub = pool_sub[~pool_sub[p_text_col].astype(str).isin(val_texts)]
@@ -383,7 +384,7 @@ jobs:
           with api.build_kaggle_client() as c:
               req = ApiSaveKernelRequest()
               req.slug = target
-              req.new_title = 'NTL87 Llama31 8B 16L Pairwise Fold0 20261227 v2'
+              req.new_title = 'NTL87 Llama31 8B 16L Pairwise Fold0 20261227 v3'
               req.text = json.dumps(nb)
               req.language = 'python'
               req.kernel_type = 'notebook'
