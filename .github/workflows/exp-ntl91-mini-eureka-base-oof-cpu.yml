@@ -73,29 +73,29 @@ jobs:
           # 1. Inventory all files in the 3 mounted base-OOF datasets
           base_oofs = {}
           inv = []
-          for root_pat in ["*pipeline-code*", "*glm53*", "*olmo2*", "*ntl80*", "*ntl82*", "*ntl85*", "*ntl86*"]:
-              for p in sorted(glob.glob(f"/kaggle/input/{root_pat}/**/*", recursive=True)):
-                  if os.path.isdir(p): continue
-                  rel = p.replace("/kaggle/input/", "")
-                  ext = Path(p).suffix.lower()
-                  if ext in (".npz", ".npy", ".parquet", ".json"):
-                      inv.append(rel)
-                  if ext == ".npy":
-                      try:
-                          arr = np.load(p, allow_pickle=True)
+          for p in sorted(glob.glob("/kaggle/input/**/*", recursive=True)):
+              if "/name-that-llm/" in p: continue
+              if os.path.isdir(p): continue
+              rel = p.replace("/kaggle/input/", "")
+              ext = Path(p).suffix.lower()
+              if ext in (".npz", ".npy", ".parquet", ".json"):
+                  inv.append(rel)
+              if ext == ".npy":
+                  try:
+                      arr = np.load(p, allow_pickle=True)
+                      if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.shape == (len(df), len(models)):
+                          base_oofs[rel] = arr.astype(np.float64)
+                  except Exception:
+                      pass
+              elif ext == ".npz":
+                  try:
+                      d = np.load(p, allow_pickle=True)
+                      for k in d.keys():
+                          arr = d[k]
                           if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.shape == (len(df), len(models)):
-                              base_oofs[rel] = arr.astype(np.float64)
-                      except Exception:
-                          pass
-                  elif ext == ".npz":
-                      try:
-                          d = np.load(p, allow_pickle=True)
-                          for k in d.keys():
-                              arr = d[k]
-                              if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.shape == (len(df), len(models)):
-                                  base_oofs[f"{rel}::{k}"] = arr.astype(np.float64)
-                      except Exception:
-                          pass
+                              base_oofs[f"{rel}::{k}"] = arr.astype(np.float64)
+                  except Exception:
+                      pass
           print(f"NTL91_INVENTORY total_files={len(inv)} sample={json.dumps(inv[:40])}", flush=True)
           print(f"NTL91_FOUND_18WAY_OOFS count={len(base_oofs)} names={json.dumps(list(base_oofs.keys())[:30])}", flush=True)
 
@@ -179,7 +179,7 @@ jobs:
           with api.build_kaggle_client() as c:
               req = ApiSaveKernelRequest()
               req.slug = target
-              req.new_title = 'NTL91 Mini Eureka Base OOF CPU 20261228'
+              req.new_title = 'NTL91 Mini Eureka Base OOF CPU 20261228 v2'
               req.text = json.dumps(nb)
               req.language = 'python'
               req.kernel_type = 'notebook'
