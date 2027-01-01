@@ -1,0 +1,126 @@
+name: submit-ntl98v4-gga82v1-20270101
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/submit-ntl98v4-gga82v1-20270101.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ntl98v4-gga82v1-submit-20270101
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Kaggle CLI
+        run: python -m pip install -q kaggle==2.2.5 six==1.17.0
+      - name: Submit NTL98 V4 and GGA82 V1 exact versions
+        run: |
+          python -u - << 'PYEOF'
+          import csv, io, json, os, re, subprocess
+          from kaggle import api
+          from kagglesdk.kernels.types.kernels_api_service import ApiListKernelSessionOutputRequest
+
+          token = os.environ.get("KAGGLE_API_TOKEN", "")
+          def sanitize(s):
+              s = str(s or "")
+              if token:
+                  s = s.replace(token, "[REDACTED]")
+              return re.sub(r"KGAT_[A-Za-z0-9_-]+|Bearer[ ]+[^ ]+", "[REDACTED]", s)
+
+          def call(*args):
+              return subprocess.run(["kaggle", *args], capture_output=True, text=True, timeout=180)
+
+          def list_submissions(comp):
+              p = call("competitions", "submissions", comp, "-v", "-q")
+              if p.returncode != 0:
+                  print(f"SUB_LIST_ERR [{comp}]: {sanitize(p.stderr)[:400]}", flush=True)
+                  return []
+              return list(csv.DictReader(io.StringIO(p.stdout)))
+
+          def list_output_files(owner, slug, version):
+              with api.build_kaggle_client() as c:
+                  oreq = ApiListKernelSessionOutputRequest()
+                  oreq.user_name = owner
+                  oreq.kernel_slug = slug
+                  oreq.version_label = f"v{version}"
+                  resp = c.kernels.kernels_api_client.list_kernel_session_output(oreq)
+                  files = []
+                  for f in (getattr(resp, "files", None) or []):
+                      name = getattr(f, "file_name", None) or getattr(f, "name", None) or str(f)
+                      files.append(name)
+                  return files
+
+          def submit_one(label, comp, kernel_ref, version, preferred_files, message):
+              print(f"=== {label} ===", flush=True)
+              owner, slug = kernel_ref.split("/", 1)
+              before = list_submissions(comp)
+              # Guard against accidental duplicate submission
+              for row in before:
+                  desc = str(row.get("description", ""))
+                  if desc.strip() == message.strip():
+                      print(f"ALREADY_SUBMITTED [{label}]: {json.dumps({k: row.get(k) for k in ('ref','status','date','publicScore','description')})}", flush=True)
+                      return
+
+              files = list_output_files(owner, slug, version)
+              print(f"OUTPUT_FILES [{label} v{version}]: {json.dumps(files)}", flush=True)
+              chosen = None
+              for pf in preferred_files:
+                  if pf in files:
+                      chosen = pf
+                      break
+              if chosen is None:
+                  # Fallback: single file matching submission.*
+                  subs = [x for x in files if os.path.basename(x).startswith("submission.")]
+                  if len(subs) == 1:
+                      chosen = subs[0]
+              if chosen is None:
+                  print(f"ERROR [{label}]: Could not determine submission file from {files}", flush=True)
+                  return False
+
+              print(f"SUBMITTING [{label}]: comp={comp} kernel={kernel_ref} v={version} file={chosen}", flush=True)
+              p = call("competitions", "submit", comp, "-k", kernel_ref, "-v", str(version), "-f", chosen, "-m", message)
+              print(f"SUBMIT_EXIT [{label}]: {p.returncode}", flush=True)
+              print(f"SUBMIT_STDOUT [{label}]: {sanitize(p.stdout)[-1000:]}", flush=True)
+              if p.returncode != 0:
+                  print(f"SUBMIT_STDERR [{label}]: {sanitize(p.stderr)[-1000:]}", flush=True)
+                  return False
+
+              after = list_submissions(comp)
+              latest = [{k: r.get(k) for k in ("ref", "status", "date", "publicScore", "description")} for r in after[:3]]
+              print(f"OFFICIAL_RECEIPT [{label}]: {json.dumps(latest)}", flush=True)
+              return True
+
+          ok1 = submit_one(
+              label="NTL98_V4",
+              comp="name-that-llm",
+              kernel_ref="kolihhan/ntl98-0-796-sixreplies-cleanpool2foldllama7",
+              version=4,
+              preferred_files=["submission.parquet"],
+              message="NTL98 V4: Clean 0.796 Mirror Control (no pre-writer Llama7 dilution)",
+          )
+          ok2 = submit_one(
+              label="GGA82_V1",
+              comp="generalist-gaming-agent",
+              kernel_ref="kolihhan/gga82-b19-looks-clean",
+              version=1,
+              preferred_files=["submission.parquet", "submission.csv", "submission.zip", "submission.json"],
+              message="GGA82 V1: Clean B2 + B19 looks baseline (LOOK_OUT_HIST=False)",
+          )
+          if not (ok1 is not False and ok2 is not False):
+              raise SystemExit(1)
+          PYEOF
